@@ -612,6 +612,7 @@ impl<S> HandshakeIo<S> {
     /// `target_record_lens` (outer ciphertext payload lengths excluding 5B header)
     /// when `payload` fits across them, or falling back to RFC 8446 §5.4 padding
     /// targeting `fallback_target_wire_bytes`.
+    #[allow(clippy::too_many_lines)]
     pub fn encrypt_flight_records(
         &mut self,
         inner_type: u8,
@@ -655,6 +656,49 @@ impl<S> HandshakeIo<S> {
                 let pad = room - take;
                 let rec =
                     cipher.encrypt_record(inner_type, &payload[offset..offset + take], pad)?;
+                out.extend_from_slice(&rec);
+                offset += take;
+            }
+            debug_assert_eq!(offset, payload.len());
+            return Ok(out);
+        }
+
+        // Overflow mirroring: the probed lens are valid and multi-record,
+        // but our flight payload is slightly larger than their total room
+        // (legitimate whenever our certificate chain differs in size from
+        // the decoy's, e.g. a different OpenSSL build). Preserve the
+        // probed record count/shape instead of collapsing to a single
+        // record: keep every record but the last at its probed size and
+        // let the last record absorb the overflow with zero padding,
+        // mirroring how real TLS stacks emit the final flight record.
+        let can_mirror_overflow = inner_type == CT_HANDSHAKE
+            && target_record_lens.len() >= 2
+            && payload.len() >= target_record_lens.len()
+            && target_record_lens
+                .iter()
+                .all(|&l| (18..=MAX_AEAD_CIPHERTEXT_LEN).contains(&l))
+            && {
+                let first_room: usize = target_record_lens[..target_record_lens.len() - 1]
+                    .iter()
+                    .map(|&l| l.saturating_sub(17))
+                    .sum();
+                let last_take = payload.len().saturating_sub(first_room);
+                (1..=MAX_PLAINTEXT_LEN).contains(&last_take)
+            };
+        if can_mirror_overflow {
+            let mut offset = 0_usize;
+            let count = target_record_lens.len();
+            for (idx, &ct_len) in target_record_lens.iter().enumerate() {
+                let is_last = idx + 1 == count;
+                let take = if is_last {
+                    payload.len() - offset
+                } else {
+                    let room = ct_len - 17;
+                    let rem_data = payload.len() - offset;
+                    let rem_records_after = count - 1 - idx;
+                    room.min(rem_data - rem_records_after)
+                };
+                let rec = cipher.encrypt_record(inner_type, &payload[offset..offset + take], 0)?;
                 out.extend_from_slice(&rec);
                 offset += take;
             }
