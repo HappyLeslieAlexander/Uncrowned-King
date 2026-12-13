@@ -1585,6 +1585,7 @@ short_id = 0x1122334455667788
         }
 
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (reload_handle, reload_rx) = server_reload_channel();
         drop(reload_rx);
 
@@ -1599,6 +1600,12 @@ short_id = 0x1122334455667788
         let started = tokio::time::Instant::now();
         let keep_running = queue_config_reload_with_loader(
             move || {
+                // Signal that the blocking thread is inside the loader before
+                // parking, so the 80ms timeout budget below measures a
+                // genuinely hung load rather than thread-spawn latency on a
+                // loaded runner (where spawn_blocking startup alone can
+                // exceed the budget and take the error path instead).
+                let _ = started_tx.send(());
                 let _ = release_rx.recv();
                 Err("stalled loader released".into())
             },
@@ -1616,6 +1623,12 @@ short_id = 0x1122334455667788
             elapsed < std::time::Duration::from_secs(2),
             "hung config loader must abort via bounded timeout, took {elapsed:?}"
         );
+        // The loader must have entered before the timeout fired; if the
+        // blocking pool failed to schedule it within its 5s budget the
+        // design intent (timeout while hung) was not exercised.
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocking config loader thread must enter closure before timing out");
         let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         assert!(
             captured.contains("server.config.reload_load_timeout"),

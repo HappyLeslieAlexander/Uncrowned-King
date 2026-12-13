@@ -3115,7 +3115,10 @@ async fn stealth_active_fallbacks_decrements_cleanly_on_unreachable_fallback_des
     cfg1.limits.as_mut().unwrap().shutdown_timeout_seconds = Some(1);
     let (srv_addr1, stop1, task1) = start_stealth_server(cfg1).await?;
 
-    let ready_dl = time::Instant::now() + Duration::from_secs(5);
+    // Generous readiness budgets: loaded CI runners can take seconds to
+    // schedule the freshly spawned server task and its observability
+    // listener; the assertions below are unchanged.
+    let ready_dl = time::Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(r) = scrape_http_endpoint(obs_addr1, "/readyz").await {
             if r.starts_with("HTTP/1.1 200 OK") {
@@ -3140,7 +3143,7 @@ async fn stealth_active_fallbacks_decrements_cleanly_on_unreachable_fallback_des
         "unreachable fallback_dest must close with 0 bytes, got {resp:?}"
     );
 
-    let m_dl = time::Instant::now() + Duration::from_secs(3);
+    let m_dl = time::Instant::now() + Duration::from_secs(30);
     loop {
         let m = scrape_http_endpoint(obs_addr1, "/metrics").await?;
         if parse_metric_u64(&m, "uncrowned_king_server_stealth_fallback_total ") == Some(1) {
