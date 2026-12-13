@@ -60,8 +60,7 @@ aggregation cannot see:
   `10 × auth_rate_limit_failures`, `0` disables): when the cross-source
   failure count within the window crosses the threshold, the limiter enters
   *enhanced mode* for at least one window — every new failure counts double
-  toward per-source bans, and the masking gate pins its rejection drain to
-  the full admission timeout. One misbehaving client cannot trip it; a
+  toward per-source bans. One misbehaving client cannot trip it; a
   botnet spreading attempts over many addresses must.
 - **Escalating bans**: each repeat ban of the same source doubles the ban
   duration (`ban_secs × 2^n`), capped at 30 days. The count survives
@@ -94,9 +93,17 @@ aggregation cannot see:
   buffering for QUIC carriers. Raise them on high-BDP (bandwidth-delay product)
   links to prevent transport-level flow control stalls. Like other limits, changes
   require a restart.
-- Reloadable via SIGHUP: credentials, policy, and the TLS/QUIC identity.
-  **Not** reloadable (need a restart): `listen`, `quic_listen`, all limits and
-  timeouts, and the observability listener.
+- Reloadable via SIGHUP: credentials (including per-credential `short_id`s),
+  policy, TLS/QUIC identity, `auth_skew_seconds`, and safe `[stealth]` fields
+  (`server_names`, `fallback_ca_cert_path`, `fallback_pinned_cert_sha256`,
+  `limit_fallback_upload`, `limit_fallback_download`).
+  **Not** reloadable (need a restart): `listen`, `quic_listen`,
+  `observability_listen`, `privacy_log`, all `[limits]` values, and structural
+  `[stealth]` fields (enabling/disabling `[stealth]`, `mode`,
+  `private_key_path`, `fallback_dest`, `fallback_sni`,
+  `fallback_connect_timeout_seconds`, `fallback_idle_timeout_seconds`,
+  `fallback_verification_ttl_seconds`, `replay_capacity`, `xver`,
+  `max_fallback_connections`).
 
 ## Alerts → likely cause → action
 
@@ -104,14 +111,21 @@ Alerts are defined in [`deploy/monitoring/prometheus-alerts.yaml`](../deploy/mon
 
 | Alert | Likely cause | Action |
 | --- | --- | --- |
-| `UncrownedKingServerNotReady` / `…Down` | shutting down, crashed, or unreachable | check logs / restart; verify scrape target |
+| `UncrownedKingServerNotReady` / `…Down` | shutting down, crashed, `own_cert` fallback unverified/conflicted, or unreachable | check logs / `/readyz` / restart; verify scrape target and `fallback_dest` health |
 | `…HandshakeFailureSpike` | wrong CA/cert, clock skew, bad/rotated secret, or a scanner | inspect `handshake_failures_total` by reason (tls/auth/replay/protocol/timeout); rotate/repair the offending material |
-| `…MaskRejectionSpike` | blind probing or prelude brute force against the masked listener | rejections are silent and rate-limited; identify sources from logs and consider edge filtering |
-| `…AuthReplaySpike` | a captured AUTH_RESPONSE is being retransmitted | every rejection fails closed; investigate sources and rotate the affected credential |
+| `…AuthRateLimitBan` | credential brute force or shared NAT / IPv6 `/64` over-aggregation | inspect `handshake_failures_total{reason="auth"}` and consider `auth_rate_limit_allowlist` for trusted NAT egress |
+| `…AuthReplaySpike` | a captured `AUTH_RESPONSE` or stealth `ClientHello` is being retransmitted | every rejection fails closed; investigate sources and rotate the affected credential / `short_id` |
 | `…HandshakeLimitSaturation` | `max_handshakes` too low or a connection flood | raise `max_handshakes` (restart) or scale out; check for abuse |
 | `…SessionLimitSaturation` | `max_sessions` too low | raise `max_sessions` (restart) or scale out |
 | `…FlowOpenFailureSpike` | policy denials, resource limits, or unreachable targets | check policy, limits, and target health |
 | `…ConfigReloadFailed` | invalid candidate config/cert/key | the running config is unchanged; fix the candidate and reload again (`server.config.reload_failure` in logs) |
+| `…StealthFallbackSpike` | active scanning, probing, or misconfigured client `short_id`/`server_public_key`/`server_names` | inspect `stealth_fallback_total`, client clock skew (`auth_skew_seconds`), and `stealth_replay_rejects_total`; adjust `limit_fallback_*` / `max_fallback_connections` if needed |
+| `…StealthProbeFailures` | `stealth.fallback_dest` unreachable or failing TLS 1.3 decoy probes | verify `fallback_dest` connectivity, DNS, and TLS 1.3/SNI configuration; `FallbackProfile` mirroring pauses until probes recover |
+| `…StealthActiveFallbacksHigh` | concurrent fallback relays approaching `max_fallback_connections` (default 1024) | check for scanning/DDoS or raise `stealth.max_fallback_connections` (restart) and review `fallback_idle_timeout_seconds` |
+| `…StealthOwnCertSpkiConflict` (**critical**) | `own_cert` UK leaf public key collided with `fallback_dest` | server latches `/readyz = 503` and blocks fallback (`0` bytes forwarded); follow incident recovery in [`docs/key-management.md`](key-management.md) §1.6 (rotate `fallback_dest` keypair first, flush collided client pin, then install fresh UK keypair + `SIGHUP`) |
+| `…StealthOwnCertFallbackBlocked` | `own_cert` closing unsafe probes with 0 bytes forwarded (`BlockedUnsafeFallback`) | check `fallback_dest` reachability, `fallback_verification_ttl_seconds`, SPKI conflict state, and `stealth.server_names` allowlist |
+| `…ClientNotReady` / `…ClientSessionConnectFailures` / `…ClientConfigReloadFailed` | client has no live carrier session, server unreachable, or bad reload candidate | check client logs (`client.session.connect_endpoint_failed`), CA/pins, and server health |
+| `…ClientStealthFallbackDetected` | client verified real decoy cert instead of UK stealth server | verify clock skew (`auth_skew_seconds`), `short_id`, `server_public_key`, and server `stealth.server_names` allowlist |
 
 ## Certificate and credential rotation
 
@@ -141,29 +155,37 @@ stop sending traffic), then in-flight sessions drain up to
 `shutdown_timeout_seconds`, then remaining tasks are aborted. Set
 `shutdown_timeout_seconds = 0` to wait indefinitely.
 
-## Transport masking (opt-in)
+## Stealth TLS 1.3 carrier (opt-in)
 
-`[masking]` (server and client, default off) hides the carrier's wire image
-from observers without a credential: preludes gate the TLS handshake, streams
-and QUIC datagrams run under per-credential ChaCha20 keystreams. Wire format
-and limits: [`masking-spec.md`](masking-spec.md). Operations checklist:
+`[stealth]` (server and client, default off; supersedes archived legacy
+`uk-mask` under [`archive/legacy-mask/`](../archive/legacy-mask/README.md))
+presents a browser-fingerprinted TLS 1.3 carrier over TCP (`own_cert`,
+`pinned_self_signed`, or `reality`) with hidden X25519 `ClientHello`
+authentication and transparent `fallback_dest` relaying. Full wire contract and
+key-isolation invariants: [`stealth-spec.md`](stealth-spec.md) and
+[`key-management.md`](key-management.md) §1.6. Operations checklist:
 
-- **Enable on both ends or neither.** A masked client against an unmasked
-  listener (or the reverse) fails closed as a handshake timeout — there is no
-  downgrade path by design.
-- **Credential count on masked TCP listeners.** The server verifies preludes
-  against every credential with no early exit (~1.4 µs at 1, ~88 µs at 64);
-  keep masked listeners at or below 64 credentials or split the listener.
-- **QUIC masking pins one credential.** `masking.quic_key_id` must name a
-  configured credential; that credential's keys mask the whole QUIC endpoint.
-  Rotating it requires a restart. Clients dialing a masked QUIC endpoint must
-  use the same credential.
-- **Changing `[masking]` requires a restart** on both server and client;
-  credential reloads rotate TCP mask keys for new connections only.
-- **Replay registry sizing.** `masking.replay_identities` (default 16 384,
-  preallocated ~150 B/identity) bounds in-memory replay history; restarts and
-  evictions reset it. Established connections are unaffected.
-- **Observability.** `uncrowned_king_server_mask_prelude_rejects_total` and
-  `…_mask_replay_rejects_total` count silent rejections; rejections also feed
-  the `auth_rate_limit_*` failure limiter, so blind probing bans exactly like
-  credential guessing does.
+- **TCP-only (no `quic_listen` / `quic://`).** Disable `quic_listen` on the
+  server and omit `quic://` client endpoints whenever `[stealth]` is enabled;
+  pass `--require-stealth` (Helm: `server.requireStealth` /
+  `client.requireStealth`) to refuse accidental non-stealth startup or reload.
+- **Per-credential `short_id` & replay scope.** Every server credential must
+  carry a unique 16-hex `short_id`. `StealthReplayCache` is in-memory per
+  process/Pod (bounded by `stealth.replay_capacity`, default `65536`); for
+  multi-replica deployments use `replicaCount: 1`, distinct per-replica
+  `stealth.key` keys, or L4 source-IP sticky routing.
+- **`own_cert` key isolation.** Use a UK-dedicated certificate/keypair distinct
+  from `fallback_dest`, configure mandatory non-empty DNS-only
+  `stealth.server_names`, and pin only UK leaf certificates on clients
+  (`pinned_cert_sha256`).
+- **Observability.** Track `uncrowned_king_server_stealth_fallback_total`,
+  `uncrowned_king_server_stealth_active_fallbacks`,
+  `uncrowned_king_server_stealth_fallback_bytes_total`,
+  `uncrowned_king_server_stealth_replay_rejects_total`,
+  `uncrowned_king_server_stealth_probe_failures_total`,
+  `uncrowned_king_server_stealth_own_cert_spki_conflicts_total`,
+  `uncrowned_king_server_stealth_own_cert_blocked_connections_total`, and
+  `uncrowned_king_client_endpoint_failures_total{phase="fallback_detected"}`.
+  Unauthenticated stealth probes fall back transparently without IP banning;
+  replays increment both `stealth_replay_rejects_total` and
+  `handshake_failures_total{reason="replay"}`.

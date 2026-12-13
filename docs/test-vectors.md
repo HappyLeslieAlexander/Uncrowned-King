@@ -130,11 +130,12 @@ An unknown required flag example:
 
 The receiver must reject it with `ERROR_UNSUPPORTED_FLAG`.
 
-## 8. Masking Prelude (docs/masking-spec.md §2)
+## 8. Legacy Masking Prelude (archived `uk-mask`)
 
-The following fixed vectors were produced by `uk_mask::MaskKeys` itself and are
-verified by `crates/uk-mask` unit tests; re-deriving them with an independent
-implementation must reproduce these bytes exactly.
+The following historical fixed vectors were produced by `uk_mask::MaskKeys`
+(archived under [`archive/legacy-mask/uk-mask/`](../archive/legacy-mask/README.md))
+and are retained for reference; active stealth deployments use
+[`stealth-spec.md`](stealth-spec.md).
 
 Input:
 

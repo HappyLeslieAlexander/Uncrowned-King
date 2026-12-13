@@ -52,7 +52,7 @@
       "targets": [
         { "refId": "A", "expr": "uncrowned_king_server_active_sessions", "legendFormat": "sessions", "datasource": { "type": "prometheus", "uid": "${datasource}" } },
         { "refId": "B", "expr": "uncrowned_king_server_active_handshakes", "legendFormat": "handshakes", "datasource": { "type": "prometheus", "uid": "${datasource}" } },
-        { "refId": "C", "expr": "uncrowned_king_server_active_flows", "legendFormat": "flows", "datasource": { "type": "prometheus", "uid": "${datasource}" } }
+        { "refId": "C", "expr": "uncrowned_king_server_active_flows", "legendFormat": "{{protocol}} flows", "datasource": { "type": "prometheus", "uid": "${datasource}" } }
       ]
     },
     {
@@ -117,6 +117,60 @@
       "targets": [
         { "refId": "A", "expr": "increase(uncrowned_king_server_config_reload_successes_total[1h])", "legendFormat": "success", "datasource": { "type": "prometheus", "uid": "${datasource}" } },
         { "refId": "B", "expr": "increase(uncrowned_king_server_config_reload_failures_total[1h])", "legendFormat": "failure", "datasource": { "type": "prometheus", "uid": "${datasource}" } }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Stealth active fallbacks",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 30 },
+      "targets": [
+        { "refId": "A", "expr": "uncrowned_king_server_stealth_active_fallbacks", "legendFormat": "active fallbacks", "datasource": { "type": "prometheus", "uid": "${datasource}" } }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Stealth fallback & probe events /s",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 30 },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(uncrowned_king_server_stealth_fallback_total[5m]))", "legendFormat": "fallbacks", "datasource": { "type": "prometheus", "uid": "${datasource}" } },
+        { "refId": "B", "expr": "sum(rate(uncrowned_king_server_stealth_replay_rejects_total[5m]))", "legendFormat": "replay rejects", "datasource": { "type": "prometheus", "uid": "${datasource}" } },
+        { "refId": "C", "expr": "sum(rate(uncrowned_king_server_stealth_probe_failures_total[5m]))", "legendFormat": "probe failures", "datasource": { "type": "prometheus", "uid": "${datasource}" } }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Stealth fallback throughput (bytes/s) by direction",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 38 },
+      "fieldConfig": { "defaults": { "unit": "Bps" } },
+      "targets": [
+        { "refId": "A", "expr": "sum by (direction) (rate(uncrowned_king_server_stealth_fallback_bytes_total[5m]))", "legendFormat": "{{direction}}", "datasource": { "type": "prometheus", "uid": "${datasource}" } }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Client endpoint failures /s by phase",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 38 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (phase) (rate(uncrowned_king_client_endpoint_failures_total[5m]))", "legendFormat": "{{phase}}", "datasource": { "type": "prometheus", "uid": "${datasource}" } }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Stealth own_cert SPKI conflicts & blocked fallbacks",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 46 },
+      "targets": [
+        { "refId": "A", "expr": "increase(uncrowned_king_server_stealth_own_cert_spki_conflicts_total[15m])", "legendFormat": "SPKI conflicts (15m)", "datasource": { "type": "prometheus", "uid": "${datasource}" } },
+        { "refId": "B", "expr": "sum(rate(uncrowned_king_server_stealth_own_cert_blocked_connections_total[5m]))", "legendFormat": "blocked fallback conns/s", "datasource": { "type": "prometheus", "uid": "${datasource}" } }
       ]
     }
   ]

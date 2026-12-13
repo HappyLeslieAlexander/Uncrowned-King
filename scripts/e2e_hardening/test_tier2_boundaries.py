@@ -1,8 +1,9 @@
-"""Tier 2 (Boundary & Corner Case Tests) for Uncrowned King Production Hardening (R1-R6).
+"""Tier 2 (Boundary & Corner Case Tests) for Uncrowned King Production Hardening.
 
-32 opaque-box boundary tests (5 each for R1-R5, 7 for R6) exercising
-exact protocol/buffer/window/config/SIGHUP/permission limits against real
-`uk-server` and `uk-client` binaries.
+76 active opaque-box boundary tests (70 F1-F14 stealth/REALITY tests across
+`test_tier2_stealth_f1_f7.py` and `test_tier2_stealth_f8_f14.py` plus 6 retained
+non-masking architectural invariant tests tagged F14), and 27 legacy [masking]/uk-mask
+tests gated behind `--include-legacy-mask`.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,9 @@ import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
+from test_tier2_stealth_f1_f7 import collect_tests as collect_stealth_f1_f7
+from test_tier2_stealth_f8_f14 import collect_tests as collect_stealth_f8_f14
+
 from uk_harness import (
     E2ETestCase,
     LocalHttpServer,
@@ -23,6 +27,7 @@ from uk_harness import (
     UkClientProcess,
     UkServerProcess,
     allow_loopback_policy,
+    assert_rejected,
     build_client_toml,
     build_server_toml,
     deterministic_bytes,
@@ -294,6 +299,7 @@ def t2_r1_04_racing_duplicate_clienthello(ctx: TestContext) -> None:
             t2.start()
             t1.join(timeout=8.0)
             t2.join(timeout=8.0)
+            assert not t1.is_alive() and not t2.is_alive(), "t2_r1_04 race thread timed out"
             assert len(results) == 2
 
             winners = [r for r in results if len(r.received) >= 6]
@@ -412,7 +418,11 @@ def t2_r2_02_per_source_clamped_to_global(ctx: TestContext) -> None:
             ),
         )
         rc_bad = run_config_check(ctx.server_bin, bad_cfg)
-        assert rc_bad.returncode != 0, "config-check accepted per_source > global"
+        assert_rejected(
+            rc_bad,
+            context="max_pre_auth_per_source > max_pre_auth_connections",
+            expected_stderr="max_pre_auth_per_source",
+        )
 
         ok_cfg = ws.write_secret(
             "ok.toml",
@@ -445,7 +455,7 @@ def t2_r2_03_zero_pre_auth_limits_rejected(ctx: TestContext) -> None:
                 ),
             )
             rc = run_config_check(ctx.server_bin, cfg)
-            assert rc.returncode != 0, f"config-check unexpectedly accepted {field}=0"
+            assert_rejected(rc, context=f"{field}=0", expected_stderr=field)
 
 
 def t2_r2_04_ipv4_mapped_ipv6_canonicalization(ctx: TestContext) -> None:
@@ -759,7 +769,11 @@ def t2_r3_03_quic_window_config_constraints(ctx: TestContext) -> None:
                 },
             ),
         )
-        assert run_config_check(ctx.server_bin, bad_cfg).returncode != 0
+        assert_rejected(
+            run_config_check(ctx.server_bin, bad_cfg),
+            context="quic_connection_receive_window < quic_stream_receive_window",
+            expected_stderr="quic_connection_receive_window",
+        )
 
         ok_cfg = ws.write_secret(
             "ok_win.toml",
@@ -1510,14 +1524,18 @@ def t2_r6_05_0644_config_or_key_rejected(ctx: TestContext) -> None:
         assert run_config_check(ctx.server_bin, cfg).returncode == 0
 
         os.chmod(cfg, 0o644)
-        assert run_config_check(ctx.server_bin, cfg).returncode != 0, (
-            "0644 server.toml should be rejected"
+        assert_rejected(
+            run_config_check(ctx.server_bin, cfg),
+            context="0644 server.toml",
+            expected_stderr="must not be accessible by group or other users",
         )
         os.chmod(cfg, 0o600)
 
         os.chmod(certs.key, 0o644)
-        assert run_config_check(ctx.server_bin, cfg).returncode != 0, (
-            "0644 server-key.pem should be rejected"
+        assert_rejected(
+            run_config_check(ctx.server_bin, cfg),
+            context="0644 server-key.pem",
+            expected_stderr="must not be accessible by group or other users",
         )
         os.chmod(certs.key, 0o600)
         assert run_config_check(ctx.server_bin, cfg).returncode == 0
@@ -1539,8 +1557,10 @@ def t2_r6_06_ipv4_mapped_observability_rejected(ctx: TestContext) -> None:
                     credentials=creds,
                 ),
             )
-            assert run_config_check(ctx.server_bin, cfg).returncode != 0, (
-                f"observability_listen={bind!r} should be rejected"
+            assert_rejected(
+                run_config_check(ctx.server_bin, cfg),
+                context=f"observability_listen={bind!r}",
+                expected_stderr="wildcard",
             )
 
 
@@ -1617,43 +1637,18 @@ def t2_r6_07_sighup_rejects_pre_auth_limit_change(ctx: TestContext) -> None:
 # ---------------------------------------------------------------------------
 
 def collect_tests(ctx: TestContext) -> List[E2ETestCase]:
-    del ctx
-    specs: List[Tuple[str, object]] = [
-        ("R1", t2_r1_01_clienthello_exact_64kib_vs_64kib_plus_1),
-        ("R1", t2_r1_02_byte_by_byte_fragmented_hello),
-        ("R1", t2_r1_03_eof_mid_clienthello),
-        ("R1", t2_r1_04_racing_duplicate_clienthello),
-        ("R1", t2_r1_05_high_bit_edge_preludes),
-        ("R2", t2_r2_01_pre_auth_limit_equals_1),
-        ("R2", t2_r2_02_per_source_clamped_to_global),
-        ("R2", t2_r2_03_zero_pre_auth_limits_rejected),
-        ("R2", t2_r2_04_ipv4_mapped_ipv6_canonicalization),
-        ("R2", t2_r2_05_burst_above_limit_no_fd_exhaustion),
-        ("R2", t2_r2_06_default_per_source_32_enforced),
-        ("R3", t2_r3_01_masked_quic_sub_nonce_and_12b_udp),
-        ("R3", t2_r3_02_masked_quic_oversized_udp_datagram),
-        ("R3", t2_r3_03_quic_window_config_constraints),
-        ("R3", t2_r3_04_masked_quic_ipv6_loopback),
-        ("R3", t2_r3_05_masked_quic_retry_enabled_with_masking),
-        ("R4", t2_r4_01_prelude_consumes_most_of_deadline),
-        ("R4", t2_r4_02_double_check_after_auth_race),
-        ("R4", t2_r4_03_unmasked_path_unaffected),
-        ("R4", t2_r4_04_short_prelude_75_bytes_exact),
-        ("R4", t2_r4_05_client_disconnect_flushes_target),
-        ("R5", t2_r5_01_counter_zero_rejected_after_hmac),
-        ("R5", t2_r5_02_counter_max_2p48_minus_1),
-        ("R5", t2_r5_03_window_edge_1023_vs_1024),
-        ("R5", t2_r5_04_64kib_exact_and_64kib_plus_1_relay),
-        ("R5", t2_r5_05_coalesced_segment_split_at_proxy),
-        ("R6", t2_r6_01_masking_replay_identities_bounds),
-        ("R6", t2_r6_02_quic_masking_missing_key_id),
-        ("R6", t2_r6_03_sighup_rejects_masking_change),
-        ("R6", t2_r6_04_sighup_rotates_tcp_mask_keys),
-        ("R6", t2_r6_05_0644_config_or_key_rejected),
-        ("R6", t2_r6_06_ipv4_mapped_observability_rejected),
-        ("R6", t2_r6_07_sighup_rejects_pre_auth_limit_change),
+    retained_f14_specs: List[Tuple[str, object]] = [
+        ("F14", t2_r2_02_per_source_clamped_to_global),
+        ("F14", t2_r2_03_zero_pre_auth_limits_rejected),
+        ("F14", t2_r3_03_quic_window_config_constraints),
+        ("F14", t2_r4_03_unmasked_path_unaffected),
+        ("F14", t2_r6_05_0644_config_or_key_rejected),
+        ("F14", t2_r6_06_ipv4_mapped_observability_rejected),
     ]
-    return [
+    cases: List[E2ETestCase] = []
+    cases.extend(collect_stealth_f1_f7(ctx))
+    cases.extend(collect_stealth_f8_f14(ctx))
+    cases.extend(
         E2ETestCase(
             name=fn.__name__,
             tier=2,
@@ -1661,5 +1656,47 @@ def collect_tests(ctx: TestContext) -> List[E2ETestCase]:
             requirement=req,
             description=(fn.__doc__ or "").splitlines()[0],
         )
-        for req, fn in specs
-    ]
+        for req, fn in retained_f14_specs
+    )
+
+    if getattr(ctx, "include_legacy_mask", False):
+        legacy_specs: List[Tuple[str, object]] = [
+            ("R1", t2_r1_01_clienthello_exact_64kib_vs_64kib_plus_1),
+            ("R1", t2_r1_02_byte_by_byte_fragmented_hello),
+            ("R1", t2_r1_03_eof_mid_clienthello),
+            ("R1", t2_r1_04_racing_duplicate_clienthello),
+            ("R1", t2_r1_05_high_bit_edge_preludes),
+            ("R2", t2_r2_01_pre_auth_limit_equals_1),
+            ("R2", t2_r2_04_ipv4_mapped_ipv6_canonicalization),
+            ("R2", t2_r2_05_burst_above_limit_no_fd_exhaustion),
+            ("R2", t2_r2_06_default_per_source_32_enforced),
+            ("R3", t2_r3_01_masked_quic_sub_nonce_and_12b_udp),
+            ("R3", t2_r3_02_masked_quic_oversized_udp_datagram),
+            ("R3", t2_r3_04_masked_quic_ipv6_loopback),
+            ("R3", t2_r3_05_masked_quic_retry_enabled_with_masking),
+            ("R4", t2_r4_01_prelude_consumes_most_of_deadline),
+            ("R4", t2_r4_02_double_check_after_auth_race),
+            ("R4", t2_r4_04_short_prelude_75_bytes_exact),
+            ("R4", t2_r4_05_client_disconnect_flushes_target),
+            ("R5", t2_r5_01_counter_zero_rejected_after_hmac),
+            ("R5", t2_r5_02_counter_max_2p48_minus_1),
+            ("R5", t2_r5_03_window_edge_1023_vs_1024),
+            ("R5", t2_r5_04_64kib_exact_and_64kib_plus_1_relay),
+            ("R5", t2_r5_05_coalesced_segment_split_at_proxy),
+            ("R6", t2_r6_01_masking_replay_identities_bounds),
+            ("R6", t2_r6_02_quic_masking_missing_key_id),
+            ("R6", t2_r6_03_sighup_rejects_masking_change),
+            ("R6", t2_r6_04_sighup_rotates_tcp_mask_keys),
+            ("R6", t2_r6_07_sighup_rejects_pre_auth_limit_change),
+        ]
+        cases.extend(
+            E2ETestCase(
+                name=fn.__name__,
+                tier=2,
+                fn=fn,
+                requirement=req,
+                description=(fn.__doc__ or "").splitlines()[0],
+            )
+            for req, fn in legacy_specs
+        )
+    return cases

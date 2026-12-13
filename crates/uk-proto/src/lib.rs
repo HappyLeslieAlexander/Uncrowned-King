@@ -19,8 +19,11 @@ pub mod error;
 pub mod flow;
 pub mod frame;
 pub mod io;
+pub mod local_file;
 pub mod observability;
+pub mod redact;
 pub mod settings;
+pub mod shaping;
 pub mod status;
 pub mod target;
 pub mod tcp;
@@ -33,7 +36,7 @@ pub use carrier::{
 };
 pub use endpoint::{
     BindExposure, EndpointError, ObservabilityBindError, resolve_observability_bind,
-    validate_host_port_endpoint, validate_observability_bind,
+    resolve_startup_observability_bind, validate_host_port_endpoint, validate_observability_bind,
 };
 pub use error::{ProtocolError, ProtocolResult};
 pub use flow::{
@@ -44,9 +47,15 @@ pub use frame::{
     validate_connection_frame,
 };
 pub use io::{FrameIoError, FrameIoResult, FrameReader, read_frame, write_frame, write_frames};
+pub use redact::{format_redacted_toml_error, redact_toml_error_message};
 pub use settings::{
     DEFAULT_MAX_STREAMS, MAX_NEGOTIATED_FLOWS, MAX_NEGOTIATED_IDLE_TIMEOUT_SECONDS,
-    NegotiatedSettings, PROTOCOL_REVISION_V1_0, SettingKey, Settings,
+    NegotiatedSettings, PROTOCOL_REVISION_V1_0, PROTOCOL_REVISION_V3_0, SettingKey, Settings,
+};
+pub use shaping::{
+    FLOW_SHAPING_MAX_BYTES, FLOW_SHAPING_MAX_FRAMES, FLOW_SHAPING_MAX_PAD_BYTES,
+    FLOW_SHAPING_MIN_PAD_BYTES, FLOW_SHAPING_SPLIT_THRESHOLD, FlowShapingState,
+    random_padding_frame,
 };
 pub use status::{ErrorCode, ErrorPayload};
 pub use target::{Target, validate_domain_name, validate_domain_pattern};

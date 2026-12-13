@@ -2,16 +2,33 @@
 
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use subtle::{Choice, ConstantTimeEq};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::watch,
+    time,
+};
+use tracing::warn;
 use uk_proto::Target;
+use zeroize::Zeroizing;
+
+use crate::{
+    config::SocksAuthConfig,
+    relay::context::{ShutdownSignal, SocksAuthRateLimiter, wait_for_shutdown_signal},
+};
 
 const VERSION: u8 = 0x05;
 const METHOD_NO_AUTH: u8 = 0x00;
+const METHOD_USER_PASS: u8 = 0x02;
 const METHOD_NO_ACCEPTABLE: u8 = 0xff;
+const USER_PASS_VERSION: u8 = 0x01;
+const MAX_RFC1929_FIELD_LEN: usize = u8::MAX as usize;
+const AUTH_STATUS_SUCCESS: u8 = 0x00;
+const AUTH_STATUS_FAILURE: u8 = 0x01;
 const CMD_CONNECT: u8 = 0x01;
 const CMD_UDP_ASSOCIATE: u8 = 0x03;
 const ATYP_IPV4: u8 = 0x01;
@@ -84,12 +101,48 @@ where
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn negotiate_request<S>(stream: &mut S) -> io::Result<Request>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    read_greeting(stream).await?;
-    send_method_selection(stream, METHOD_NO_AUTH).await?;
+    negotiate_request_with_auth(stream, None).await
+}
+
+pub(crate) struct SocksAuthGuard<'a> {
+    pub(crate) limiter: &'a SocksAuthRateLimiter,
+    pub(crate) peer_ip: IpAddr,
+    pub(crate) shutdown_rx: watch::Receiver<ShutdownSignal>,
+}
+
+pub(crate) async fn negotiate_request_with_auth<S>(
+    stream: &mut S,
+    auth: Option<&SocksAuthConfig>,
+) -> io::Result<Request>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    negotiate_request_with_auth_guarded(stream, auth, None).await
+}
+
+pub(crate) async fn negotiate_request_with_auth_guarded<S>(
+    stream: &mut S,
+    auth: Option<&SocksAuthConfig>,
+    auth_guard: Option<SocksAuthGuard<'_>>,
+) -> io::Result<Request>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let required_method = if auth.is_some() {
+        METHOD_USER_PASS
+    } else {
+        METHOD_NO_AUTH
+    };
+    read_greeting(stream, required_method).await?;
+    send_method_selection(stream, required_method).await?;
+    if let Some(expected) = auth {
+        negotiate_user_pass_auth(stream, expected, auth_guard).await?;
+    }
     read_request(stream).await
 }
 
@@ -151,7 +204,7 @@ pub(crate) fn decode_udp_datagram(packet: &[u8]) -> io::Result<UdpDatagram> {
     })
 }
 
-async fn read_greeting<S>(stream: &mut S) -> io::Result<()>
+async fn read_greeting<S>(stream: &mut S, required_method: u8) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -174,12 +227,166 @@ where
 
     let mut methods = vec![0_u8; usize::from(method_count)];
     read_greeting_exact(stream, &mut methods).await?;
-    if methods.contains(&METHOD_NO_AUTH) {
+    if methods.contains(&required_method) {
         Ok(())
     } else {
         send_method_selection(stream, METHOD_NO_ACCEPTABLE).await?;
         Err(protocol_error("socks client offered no supported method"))
     }
+}
+
+async fn send_auth_reply<S>(stream: &mut S, status: u8) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    stream.write_all(&[USER_PASS_VERSION, status]).await?;
+    stream.flush().await
+}
+
+async fn read_user_pass_credentials<S>(
+    stream: &mut S,
+) -> io::Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let version = match stream.read_u8().await {
+        Ok(version) => version,
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+            return Err(protocol_error("truncated socks auth version"));
+        }
+        Err(err) => return Err(err),
+    };
+    if version != USER_PASS_VERSION {
+        let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+        return Err(protocol_error("unsupported socks auth version"));
+    }
+
+    let ulen = match stream.read_u8().await {
+        Ok(ulen) => ulen,
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+            return Err(protocol_error("truncated socks auth username length"));
+        }
+        Err(err) => return Err(err),
+    };
+    if ulen == 0 {
+        let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+        return Err(protocol_error("empty socks auth username"));
+    }
+    let mut username = Zeroizing::new(vec![0_u8; usize::from(ulen)]);
+    if let Err(err) = stream.read_exact(&mut username).await {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+            return Err(protocol_error("truncated socks auth username"));
+        }
+        return Err(err);
+    }
+
+    let plen = match stream.read_u8().await {
+        Ok(plen) => plen,
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+            return Err(protocol_error("truncated socks auth password length"));
+        }
+        Err(err) => return Err(err),
+    };
+    if plen == 0 {
+        let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+        return Err(protocol_error("empty socks auth password"));
+    }
+    let mut password = Zeroizing::new(vec![0_u8; usize::from(plen)]);
+    if let Err(err) = stream.read_exact(&mut password).await {
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+            return Err(protocol_error("truncated socks auth password"));
+        }
+        return Err(err);
+    }
+    Ok((username, password))
+}
+
+/// Compares a variable-length RFC 1929 credential field against `expected`
+/// without short-circuiting on length mismatch.
+///
+/// `subtle::ConstantTimeEq` for `&[u8]` returns `Choice(0)` immediately when
+/// slice lengths differ, which leaks whether `provided.len() == expected.len()`.
+/// Padding both operands into fixed-size `Zeroizing<[u8; 255]>` buffers ensures
+/// the `subtle` slice comparison always runs over all 255 bytes regardless of
+/// either input's length, then combines the byte equality with constant-time
+/// length equality and RFC 1929 upper-bound checks.
+fn ct_eq_rfc1929_field(provided: &[u8], expected: &[u8]) -> Choice {
+    let mut provided_buf = Zeroizing::new([0_u8; MAX_RFC1929_FIELD_LEN]);
+    let mut expected_buf = Zeroizing::new([0_u8; MAX_RFC1929_FIELD_LEN]);
+
+    let provided_copy_len = provided.len().min(MAX_RFC1929_FIELD_LEN);
+    let expected_copy_len = expected.len().min(MAX_RFC1929_FIELD_LEN);
+    provided_buf[..provided_copy_len].copy_from_slice(&provided[..provided_copy_len]);
+    expected_buf[..expected_copy_len].copy_from_slice(&expected[..expected_copy_len]);
+
+    let bytes_eq = provided_buf.as_slice().ct_eq(expected_buf.as_slice());
+    let provided_fits = Choice::from(u8::from(provided.len() <= MAX_RFC1929_FIELD_LEN));
+    let expected_fits = Choice::from(u8::from(expected.len() <= MAX_RFC1929_FIELD_LEN));
+    let len_eq = u8::try_from(provided_copy_len)
+        .unwrap_or(u8::MAX)
+        .ct_eq(&u8::try_from(expected_copy_len).unwrap_or(u8::MAX));
+    bytes_eq & len_eq & provided_fits & expected_fits
+}
+
+async fn negotiate_user_pass_auth<S>(
+    stream: &mut S,
+    expected: &SocksAuthConfig,
+    auth_guard: Option<SocksAuthGuard<'_>>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (username, password) = read_user_pass_credentials(stream).await?;
+
+    // Re-check active ban right before verifying credentials so concurrent
+    // connections opened before the ban cannot keep brute-forcing.
+    if let Some(guard) = auth_guard.as_ref() {
+        if let Some(remaining) = guard.limiter.check(guard.peer_ip) {
+            warn!(
+                event = "socks5.auth.rate_limited",
+                peer = %guard.peer_ip,
+                retry_after_ms = remaining.as_millis()
+            );
+            let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socks5 authentication temporarily rate-limited for peer",
+            ));
+        }
+    }
+
+    let user_ok = ct_eq_rfc1929_field(username.as_slice(), expected.username.as_bytes());
+    let pass_ok = ct_eq_rfc1929_field(password.as_slice(), expected.password.as_bytes());
+    if !bool::from(user_ok & pass_ok) {
+        let mut shutdown_cancelled = false;
+        if let Some(mut guard) = auth_guard {
+            let delay = guard.limiter.record_failure(guard.peer_ip);
+            if !delay.is_zero() {
+                tokio::select! {
+                    () = time::sleep(delay) => {}
+                    _ = wait_for_shutdown_signal(&mut guard.shutdown_rx) => {
+                        shutdown_cancelled = true;
+                    }
+                }
+            }
+        }
+        if !shutdown_cancelled {
+            let _ = send_auth_reply(stream, AUTH_STATUS_FAILURE).await;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid socks username or password",
+        ));
+    }
+    if let Some(guard) = auth_guard {
+        guard.limiter.record_success(guard.peer_ip);
+    }
+    send_auth_reply(stream, AUTH_STATUS_SUCCESS).await
 }
 
 async fn send_method_selection<S>(stream: &mut S, method: u8) -> io::Result<()>
@@ -1040,6 +1247,210 @@ mod tests {
         let mut reply = [0_u8; 10];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply[1], Reply::GeneralFailure.code());
+        assert!(server_task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn rfc1929_auth_accepts_valid_credentials_and_rejects_no_auth() {
+        let auth = SocksAuthConfig {
+            username: "alice".to_owned(),
+            password: "correct-horse-battery".to_owned(),
+        };
+
+        // Offering only NO_AUTH must be rejected with 0xFF when socks_auth is configured.
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let auth_clone = auth.clone();
+        let server_task = tokio::spawn(async move {
+            negotiate_request_with_auth(&mut server, Some(&auth_clone)).await
+        });
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method_response = [0_u8; 2];
+        client.read_exact(&mut method_response).await.unwrap();
+        assert_eq!(method_response, [0x05, METHOD_NO_ACCEPTABLE]);
+        assert!(server_task.await.unwrap().is_err());
+
+        // Offering wrong password must fail subnegotiation with status 0x01.
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let auth_clone = auth.clone();
+        let server_task = tokio::spawn(async move {
+            negotiate_request_with_auth(&mut server, Some(&auth_clone)).await
+        });
+        client
+            .write_all(&[0x05, 0x02, 0x00, METHOD_USER_PASS])
+            .await
+            .unwrap();
+        client.read_exact(&mut method_response).await.unwrap();
+        assert_eq!(method_response, [0x05, METHOD_USER_PASS]);
+        client
+            .write_all(&[
+                0x01, 5, b'a', b'l', b'i', b'c', b'e', 5, b'w', b'r', b'o', b'n', b'g',
+            ])
+            .await
+            .unwrap();
+        let mut auth_response = [0_u8; 2];
+        client.read_exact(&mut auth_response).await.unwrap();
+        assert_eq!(auth_response, [USER_PASS_VERSION, AUTH_STATUS_FAILURE]);
+        assert!(server_task.await.unwrap().is_err());
+
+        // Valid credentials proceed to CONNECT request.
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let server_task =
+            tokio::spawn(
+                async move { negotiate_request_with_auth(&mut server, Some(&auth)).await },
+            );
+        client
+            .write_all(&[0x05, 0x01, METHOD_USER_PASS])
+            .await
+            .unwrap();
+        client.read_exact(&mut method_response).await.unwrap();
+        assert_eq!(method_response, [0x05, METHOD_USER_PASS]);
+        let mut creds = vec![USER_PASS_VERSION, 5];
+        creds.extend_from_slice(b"alice");
+        creds.push(21);
+        creds.extend_from_slice(b"correct-horse-battery");
+        client.write_all(&creds).await.unwrap();
+        client.read_exact(&mut auth_response).await.unwrap();
+        assert_eq!(auth_response, [USER_PASS_VERSION, AUTH_STATUS_SUCCESS]);
+        client
+            .write_all(&[
+                0x05,
+                CMD_CONNECT,
+                0x00,
+                ATYP_IPV4,
+                93,
+                184,
+                216,
+                34,
+                0x01,
+                0xbb,
+            ])
+            .await
+            .unwrap();
+        let request = server_task.await.unwrap().unwrap();
+        assert_eq!(
+            request,
+            Request::Connect(Target::Ipv4(Ipv4Addr::new(93, 184, 216, 34), 443))
+        );
+    }
+
+    #[test]
+    fn cc_01_ct_eq_rfc1929_field_handles_lengths_trailing_nuls_and_bounds() {
+        assert!(bool::from(ct_eq_rfc1929_field(b"alice", b"alice")));
+        assert!(!bool::from(ct_eq_rfc1929_field(b"alice", b"alicx")));
+        assert!(!bool::from(ct_eq_rfc1929_field(b"alice", b"alice1")));
+        assert!(!bool::from(ct_eq_rfc1929_field(b"alice1", b"alice")));
+        // Trailing NUL bytes must never be confused with zero-padding.
+        assert!(!bool::from(ct_eq_rfc1929_field(b"alice", b"alice\0")));
+        assert!(!bool::from(ct_eq_rfc1929_field(b"alice\0", b"alice")));
+        assert!(bool::from(ct_eq_rfc1929_field(b"a\0b", b"a\0b")));
+        assert!(!bool::from(ct_eq_rfc1929_field(b"a\0b", b"a\0b\0")));
+
+        // Full RFC 1929 maximum (255 bytes) matches exactly, including last byte.
+        let max_a = [b'x'; MAX_RFC1929_FIELD_LEN];
+        let mut max_b = [b'x'; MAX_RFC1929_FIELD_LEN];
+        assert!(bool::from(ct_eq_rfc1929_field(&max_a, &max_b)));
+        max_b[MAX_RFC1929_FIELD_LEN - 1] = b'y';
+        assert!(!bool::from(ct_eq_rfc1929_field(&max_a, &max_b)));
+
+        // Over-long (>255) slices must always fail closed even if the first 255 bytes match.
+        let overlong = [b'z'; MAX_RFC1929_FIELD_LEN + 1];
+        assert!(!bool::from(ct_eq_rfc1929_field(&overlong, &overlong)));
+        assert!(!bool::from(ct_eq_rfc1929_field(
+            &overlong[..MAX_RFC1929_FIELD_LEN],
+            &overlong
+        )));
+    }
+
+    #[tokio::test]
+    async fn cc_01_rfc1929_auth_rejects_trailing_nul_and_accepts_max_255_byte_credentials() {
+        let max_user = "u".repeat(MAX_RFC1929_FIELD_LEN);
+        let max_pass = "p".repeat(MAX_RFC1929_FIELD_LEN);
+        let auth = SocksAuthConfig {
+            username: max_user.clone(),
+            password: max_pass.clone(),
+        };
+
+        // Valid 255-byte username and password succeed.
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let auth_clone = auth.clone();
+        let server_task = tokio::spawn(async move {
+            negotiate_request_with_auth(&mut server, Some(&auth_clone)).await
+        });
+        client
+            .write_all(&[0x05, 0x01, METHOD_USER_PASS])
+            .await
+            .unwrap();
+        let mut method_response = [0_u8; 2];
+        client.read_exact(&mut method_response).await.unwrap();
+        assert_eq!(method_response, [0x05, METHOD_USER_PASS]);
+
+        let mut creds = Vec::with_capacity(3 + 2 * MAX_RFC1929_FIELD_LEN);
+        creds.push(USER_PASS_VERSION);
+        creds.push(u8::MAX);
+        creds.extend_from_slice(max_user.as_bytes());
+        creds.push(u8::MAX);
+        creds.extend_from_slice(max_pass.as_bytes());
+        client.write_all(&creds).await.unwrap();
+        let mut auth_response = [0_u8; 2];
+        client.read_exact(&mut auth_response).await.unwrap();
+        assert_eq!(auth_response, [USER_PASS_VERSION, AUTH_STATUS_SUCCESS]);
+        client
+            .write_all(&[
+                0x05,
+                CMD_CONNECT,
+                0x00,
+                ATYP_IPV4,
+                93,
+                184,
+                216,
+                34,
+                0x01,
+                0xbb,
+            ])
+            .await
+            .unwrap();
+        let req = server_task.await.unwrap().unwrap();
+        assert_eq!(
+            req,
+            Request::Connect(Target::Ipv4(Ipv4Addr::new(93, 184, 216, 34), 443))
+        );
+
+        // Trailing NUL on password must be rejected (zero-padding must not collide).
+        let short_auth = SocksAuthConfig {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+        };
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let server_task = tokio::spawn(async move {
+            negotiate_request_with_auth(&mut server, Some(&short_auth)).await
+        });
+        client
+            .write_all(&[0x05, 0x01, METHOD_USER_PASS])
+            .await
+            .unwrap();
+        client.read_exact(&mut method_response).await.unwrap();
+        client
+            .write_all(&[
+                USER_PASS_VERSION,
+                5,
+                b'a',
+                b'l',
+                b'i',
+                b'c',
+                b'e',
+                7,
+                b's',
+                b'e',
+                b'c',
+                b'r',
+                b'e',
+                b't',
+                0x00,
+            ])
+            .await
+            .unwrap();
+        client.read_exact(&mut auth_response).await.unwrap();
+        assert_eq!(auth_response, [USER_PASS_VERSION, AUTH_STATUS_FAILURE]);
         assert!(server_task.await.unwrap().is_err());
     }
 }

@@ -21,16 +21,19 @@
 cargo fmt --all --check
 
 # 2. 严格 Clippy 静态代码分析 (不允许任何 warning)
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 # 3. 运行全工作区单元测试与集成测试
-cargo test --workspace
+cargo test --workspace --locked
 
 # 4. 文档构建与链接有效性检查
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# 5. 依赖许可证与漏洞审计 (若已安装 cargo-deny)
-cargo deny check
+# 5. 双工作区依赖许可证与漏洞审计 (若已安装 cargo-deny / cargo-audit)
+for dir in . crates/uk-proto/fuzz; do
+  cargo deny --locked --config deny.toml --manifest-path "$dir/Cargo.toml" check
+  cargo audit --file "$dir/Cargo.lock"
+done
 ```
 
 ---
@@ -41,6 +44,7 @@ cargo deny check
    - 基础类型与编解码协议放在 `uk-proto`，避免引入不必要的重量级运行时依赖。
    - 鉴权与密码学操作放在 `uk-auth`，所有私钥与 Secret 必须实现 `Zeroize` 并提供防时序攻击比较。
    - 路由与访问控制放在 `uk-policy`。
+   - 纯 Rust 浏览器指纹 TLS 1.3 / REALITY / `own_cert` 隐蔽传输引擎放在 `uk-stealth`。
    - 服务端与客户端逻辑分别隔离在 `uk-server` 和 `uk-client` 中。
 2. **错误处理**：
    - 库内部使用专有强类型 Error 枚举（如 `ProtocolError`, `AuthError`, `PolicyError`）。

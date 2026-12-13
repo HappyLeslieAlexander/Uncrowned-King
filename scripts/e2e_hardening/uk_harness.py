@@ -4,13 +4,17 @@ Prometheus /metrics + /readyz + JSON-log pollers, loopback multi-source
 discovery, and deterministic local HTTP/TCP/UDP targets.
 """
 
+import ast
+import atexit
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 import base64
+import errno
 import hashlib
 import http.client
 import http.server
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -22,8 +26,72 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeVar, Union
 from urllib.parse import parse_qs, urlparse
+
+T = TypeVar("T")
+
+_logger = logging.getLogger(__name__)
+
+_TRANSIENT_ACCEPT_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EINTR", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "EWOULDBLOCK", None),
+        getattr(errno, "ECONNABORTED", None),
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "EPROTO", None),
+    )
+    if code is not None
+)
+
+
+def _is_transient_accept_error(exc: OSError) -> bool:
+    return (
+        isinstance(
+            exc,
+            (BlockingIOError, ConnectionAbortedError, ConnectionResetError, InterruptedError),
+        )
+        or exc.errno in _TRANSIENT_ACCEPT_ERRNOS
+    )
+
+_ACTIVE_RESOURCES_LOCK = threading.Lock()
+_ACTIVE_PROCS: Set["_ManagedUkProcess"] = set()
+_ACTIVE_WORKSPACES: Set["EphemeralWorkspace"] = set()
+
+
+def cleanup_active_resources() -> None:
+    """Best-effort idempotent teardown of live uk-* subprocesses and temp workspaces.
+
+    Registered with `atexit` and invoked on `SIGTERM` in `run_e2e.py` so CI
+    timeouts or external termination never leave orphan servers or `/tmp/uk_e2e_*`.
+    """
+    with _ACTIVE_RESOURCES_LOCK:
+        procs = list(_ACTIVE_PROCS)
+        _ACTIVE_PROCS.clear()
+    for proc in procs:
+        try:
+            proc.stop(timeout=2.0)
+        except Exception:
+            try:
+                if proc.proc.poll() is None:
+                    proc.proc.kill()
+                    proc.proc.wait(timeout=2.0)
+            except Exception:
+                pass
+
+    with _ACTIVE_RESOURCES_LOCK:
+        workspaces = list(_ACTIVE_WORKSPACES)
+        _ACTIVE_WORKSPACES.clear()
+    for ws in workspaces:
+        try:
+            ws.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+atexit.register(cleanup_active_resources)
 
 
 # ---------------------------------------------------------------------------
@@ -244,19 +312,120 @@ def generate_test_certs(
     return CertBundle(ca_cert=ca_cert, ca_key=ca_key, cert=cert, key=key)
 
 
+def generate_cert_with_existing_key(
+    workdir: Path,
+    existing_key: Union[Path, str],
+    ca_cert: Union[Path, str],
+    ca_key: Union[Path, str],
+    san_dns: Sequence[str] = ("localhost",),
+    san_ips: Sequence[str] = ("127.0.0.1", "::1"),
+    cn: str = "localhost",
+    prefix: str = "same_spki",
+    days: int = 2,
+) -> CertBundle:
+    """Sign a fresh leaf certificate using an existing private key (distinct DER, same SPKI)."""
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    existing_key = Path(existing_key)
+    ca_cert = Path(ca_cert)
+    ca_key = Path(ca_key)
+
+    cert = workdir / f"{prefix}-cert.pem"
+    csr = workdir / f"{prefix}.csr"
+    extfile = workdir / f"{prefix}.ext"
+
+    san_parts = [f"DNS:{d}" for d in san_dns] + [f"IP:{ip}" for ip in san_ips]
+    ext_content = f"subjectAltName={','.join(san_parts)}\nbasicConstraints=CA:FALSE\n"
+    extfile.write_text(ext_content, encoding="utf-8")
+
+    _run_openssl(
+        [
+            "req",
+            "-new",
+            "-key",
+            str(existing_key),
+            "-out",
+            str(csr),
+            "-subj",
+            f"/CN={cn}",
+        ]
+    )
+    _run_openssl(
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(csr),
+            "-CA",
+            str(ca_cert),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(cert),
+            "-days",
+            str(days),
+            "-extfile",
+            str(extfile),
+        ]
+    )
+    os.chmod(cert, 0o644)
+    return CertBundle(ca_cert=ca_cert, ca_key=ca_key, cert=cert, key=existing_key)
+
+
 def _toml_val(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
     if isinstance(val, int):
         return str(val)
     if isinstance(val, str):
-        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
+        parts: List[str] = []
+        for ch in val:
+            code = ord(ch)
+            if ch == "\\":
+                parts.append("\\\\")
+            elif ch == '"':
+                parts.append('\\"')
+            elif ch == "\b":
+                parts.append("\\b")
+            elif ch == "\t":
+                parts.append("\\t")
+            elif ch == "\n":
+                parts.append("\\n")
+            elif ch == "\f":
+                parts.append("\\f")
+            elif ch == "\r":
+                parts.append("\\r")
+            elif code < 0x20 or code == 0x7F:
+                parts.append(f"\\u{code:04x}")
+            else:
+                parts.append(ch)
+        return '"' + "".join(parts) + '"'
     if isinstance(val, Path):
         return _toml_val(str(val))
     if isinstance(val, (list, tuple)):
         return "[" + ", ".join(_toml_val(v) for v in val) + "]"
+    if isinstance(val, dict):
+        items = ", ".join(
+            f"{k} = {_toml_val(v)}" for k, v in val.items() if v is not None
+        )
+        return "{ " + items + " }"
     raise TypeError(f"unsupported TOML value type: {type(val).__name__}")
+
+
+def _emit_toml_table(lines: List[str], header: str, data: Dict[str, Any]) -> None:
+    lines.append(f"[{header}]")
+    subtables: List[Tuple[str, Dict[str, Any]]] = []
+    for k, v in data.items():
+        if v is None:
+            continue
+        if isinstance(v, dict):
+            subtables.append((k, v))
+        else:
+            lines.append(f"{k} = {_toml_val(v)}")
+    lines.append("")
+    for subk, subdict in subtables:
+        _emit_toml_table(lines, f"{header}.{subk}", subdict)
 
 
 def build_policy_toml(rules: Sequence[Dict[str, Any]]) -> str:
@@ -299,21 +468,23 @@ def allow_loopback_policy(
 def build_server_toml(
     *,
     listen: str,
-    cert_path: Path,
-    key_path: Path,
+    cert_path: Optional[Union[Path, str]] = None,
+    key_path: Optional[Union[Path, str]] = None,
     credentials: Sequence[Dict[str, Any]],
-    policy_path: Optional[Path] = None,
+    policy_path: Optional[Union[Path, str]] = None,
     quic_listen: Optional[str] = None,
     observability_listen: Optional[str] = None,
     auth_skew_seconds: Optional[int] = None,
+    privacy_log: Optional[bool] = None,
     limits: Optional[Dict[str, Any]] = None,
     masking: Optional[Dict[str, Any]] = None,
+    stealth: Optional[Dict[str, Any]] = None,
 ) -> str:
-    lines: List[str] = [
-        f"listen = {_toml_val(listen)}",
-        f"cert_path = {_toml_val(cert_path)}",
-        f"key_path = {_toml_val(key_path)}",
-    ]
+    lines: List[str] = [f"listen = {_toml_val(listen)}"]
+    if cert_path is not None:
+        lines.append(f"cert_path = {_toml_val(cert_path)}")
+    if key_path is not None:
+        lines.append(f"key_path = {_toml_val(key_path)}")
     if quic_listen is not None:
         lines.append(f"quic_listen = {_toml_val(quic_listen)}")
     if observability_listen is not None:
@@ -322,14 +493,12 @@ def build_server_toml(
         lines.append(f"policy_path = {_toml_val(policy_path)}")
     if auth_skew_seconds is not None:
         lines.append(f"auth_skew_seconds = {_toml_val(auth_skew_seconds)}")
+    if privacy_log is not None:
+        lines.append(f"privacy_log = {_toml_val(privacy_log)}")
     lines.append("")
 
     if limits is not None:
-        lines.append("[limits]")
-        for k, v in limits.items():
-            if v is not None:
-                lines.append(f"{k} = {_toml_val(v)}")
-        lines.append("")
+        _emit_toml_table(lines, "limits", limits)
 
     for cred in credentials:
         lines.append("[[credentials]]")
@@ -339,11 +508,10 @@ def build_server_toml(
         lines.append("")
 
     if masking is not None:
-        lines.append("[masking]")
-        for k, v in masking.items():
-            if v is not None:
-                lines.append(f"{k} = {_toml_val(v)}")
-        lines.append("")
+        _emit_toml_table(lines, "masking", masking)
+
+    if stealth is not None:
+        _emit_toml_table(lines, "stealth", stealth)
 
     return "\n".join(lines)
 
@@ -351,40 +519,111 @@ def build_server_toml(
 def build_client_toml(
     *,
     server_addr: str,
-    ca_cert_path: Path,
+    ca_cert_path: Optional[Union[Path, str]] = None,
     key_id: str,
     secret: str,
     server_name: str = "localhost",
     server_addrs: Optional[Sequence[str]] = None,
     observability_listen: Optional[str] = None,
     masking: Optional[Dict[str, Any]] = None,
+    stealth: Optional[Dict[str, Any]] = None,
+    socks_auth: Optional[Dict[str, Any]] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> str:
     lines: List[str] = [
         f"server_addr = {_toml_val(server_addr)}",
         f"server_name = {_toml_val(server_name)}",
-        f"ca_cert_path = {_toml_val(ca_cert_path)}",
-        f"key_id = {_toml_val(key_id)}",
-        f"secret = {_toml_val(secret)}",
     ]
+    if ca_cert_path is not None:
+        lines.append(f"ca_cert_path = {_toml_val(ca_cert_path)}")
+    lines.extend(
+        [
+            f"key_id = {_toml_val(key_id)}",
+            f"secret = {_toml_val(secret)}",
+        ]
+    )
     if server_addrs is not None:
         lines.append(f"server_addrs = {_toml_val(list(server_addrs))}")
     if observability_listen is not None:
         lines.append(f"observability_listen = {_toml_val(observability_listen)}")
+    extra_tables: List[Tuple[str, Dict[str, Any]]] = []
     if extra:
         for k, v in extra.items():
-            if v is not None:
+            if v is None:
+                continue
+            if isinstance(v, dict):
+                extra_tables.append((k, v))
+            else:
                 lines.append(f"{k} = {_toml_val(v)}")
     lines.append("")
 
     if masking is not None:
-        lines.append("[masking]")
-        for k, v in masking.items():
-            if v is not None:
-                lines.append(f"{k} = {_toml_val(v)}")
-        lines.append("")
+        _emit_toml_table(lines, "masking", masking)
+
+    if stealth is not None:
+        _emit_toml_table(lines, "stealth", stealth)
+
+    if socks_auth is not None:
+        _emit_toml_table(lines, "socks_auth", socks_auth)
+
+    for tbl_k, tbl_v in extra_tables:
+        _emit_toml_table(lines, tbl_k, tbl_v)
 
     return "\n".join(lines)
+
+
+def cert_sha256_der(cert_pem_path: Union[Path, str], colon: bool = True) -> str:
+    """Compute OpenSSL-compatible leaf certificate DER SHA-256 fingerprint."""
+    text = Path(cert_pem_path).read_text(encoding="utf-8")
+    chunks: List[str] = []
+    in_cert = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s == "-----BEGIN CERTIFICATE-----":
+            in_cert = True
+            continue
+        if s == "-----END CERTIFICATE-----":
+            break
+        if in_cert:
+            chunks.append(s)
+    if not chunks:
+        raise ValueError(f"no CERTIFICATE PEM block found in {cert_pem_path}")
+    der = base64.b64decode("".join(chunks))
+    digest = hashlib.sha256(der).hexdigest()
+    if colon:
+        upper = digest.upper()
+        return ":".join(upper[i : i + 2] for i in range(0, len(upper), 2))
+    return digest
+
+
+def cert_spki_sha256_der(cert_pem_path: Union[Path, str], colon: bool = True) -> str:
+    """Compute canonical DER SubjectPublicKeyInfo (SPKI) SHA-256 fingerprint."""
+    pub = subprocess.run(
+        ["openssl", "x509", "-in", str(cert_pem_path), "-pubkey", "-noout"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if pub.returncode != 0:
+        raise RuntimeError(
+            f"openssl x509 -pubkey failed (rc={pub.returncode}): {pub.stderr.decode('utf-8', errors='replace')}"
+        )
+    der = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "der"],
+        input=pub.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if der.returncode != 0:
+        raise RuntimeError(
+            f"openssl pkey -pubin -outform der failed (rc={der.returncode}): {der.stderr.decode('utf-8', errors='replace')}"
+        )
+    digest = hashlib.sha256(der.stdout).hexdigest()
+    if colon:
+        upper = digest.upper()
+        return ":".join(upper[i : i + 2] for i in range(0, len(upper), 2))
+    return digest
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +723,7 @@ def wait_for_metric(
                 last_val = get_metric(body, name, labels=labels, default=default)
                 if predicate(last_val):
                     return last_val
-        except OSError:
+        except (OSError, http.client.HTTPException):
             pass
         rem = deadline - time.monotonic()
         if rem <= 0:
@@ -499,16 +738,230 @@ def wait_for_metric(
 # Subprocess Managers: uk-server & uk-client
 # ---------------------------------------------------------------------------
 
-def run_config_check(
-    bin_path: Path, config_path: Path, timeout: float = 10.0
+STEALTH_P2_KEYS: Dict[str, Any] = {
+    "xver": "xver",
+    "xver_candidates": ("xver", "fallback_proxy_protocol"),
+    "keygen_in_flag": "-i",
+    "keygen_in_candidates": ("-i", "--in-key"),
+}
+
+
+def wait_for_condition(
+    predicate: Callable[[], Optional[T]],
+    timeout: float = 10.0,
+    poll_interval: float = 0.02,
+    desc: str = "condition",
+) -> T:
+    """Bounded deterministic poller returning the first truthy/non-None result."""
+    deadline = time.monotonic() + timeout
+    while True:
+        val = predicate()
+        if val:
+            return val
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"timed out waiting for {desc} after {timeout:.2f}s")
+        time.sleep(min(poll_interval, rem))
+
+
+def _raise_if_process_crashed(
+    proc: subprocess.CompletedProcess, label: str
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [str(bin_path), "--config", str(config_path), "config-check"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout,
-        check=False,
+    """Fail fast on signal termination (`rc < 0`, e.g. SIGKILL -9 / SIGSEGV -11) or Rust panic (`rc == 101`)."""
+    if proc.returncode < 0 or proc.returncode == 101:
+        raise RuntimeError(
+            f"{label} terminated abnormally (rc={proc.returncode}): "
+            f"stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+        )
+    return proc
+
+
+def assert_rejected(
+    proc: subprocess.CompletedProcess,
+    *,
+    context: str = "",
+    expected_stderr: Optional[Union[str, Sequence[str]]] = None,
+) -> None:
+    """Assert a subprocess exited with a clean non-zero rejection (never signal death or panic)."""
+    _raise_if_process_crashed(proc, context or "subprocess")
+    assert proc.returncode > 0, (
+        f"{context or 'command'} unexpectedly succeeded (rc={proc.returncode}): "
+        f"stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+    )
+    if expected_stderr is not None:
+        needles = (
+            (expected_stderr,)
+            if isinstance(expected_stderr, str)
+            else tuple(expected_stderr)
+        )
+        combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        combined_lower = combined.lower()
+        assert any(n.lower() in combined_lower for n in needles), (
+            f"{context or 'command'} rejected (rc={proc.returncode}) without expected "
+            f"diagnostic {needles!r}: stderr={proc.stderr!r}, stdout={proc.stdout!r}"
+        )
+
+
+def run_keygen(
+    server_bin: Path,
+    args: Sequence[Union[str, Path]] = (),
+    timeout: float = 10.0,
+) -> Tuple[int, str, str, Dict[str, Any]]:
+    """Run `uk-server keygen` and parse TOML-style output lines into a dict."""
+    proc = _raise_if_process_crashed(
+        subprocess.run(
+            [str(server_bin), "keygen", *(str(a) for a in args)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        ),
+        f"{server_bin.name} keygen",
+    )
+    parsed: Dict[str, Any] = {}
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, raw_v = line.split("=", 1)
+        k = k.strip()
+        raw_v = raw_v.strip()
+        try:
+            parsed[k] = ast.literal_eval(raw_v)
+        except (SyntaxError, ValueError):
+            parsed[k] = raw_v
+    return proc.returncode, proc.stdout, proc.stderr, parsed
+
+
+def resolve_stealth_xver_key(
+    server_bin: Path,
+    workdir: Optional[Path] = None,
+    ctx: Optional["TestContext"] = None,
+) -> str:
+    """Probe `uk-server config-check` for the supported stealth PROXY protocol key."""
+    if ctx is not None and "stealth_xver_key" in ctx.cache:
+        return str(ctx.cache["stealth_xver_key"])
+
+    parent_dir: Optional[Path] = None
+    if workdir is not None:
+        parent_dir = Path(workdir)
+        parent_dir.mkdir(parents=True, exist_ok=True)
+    # Always isolate probe files in a dedicated temporary subdirectory so we
+    # never clobber caller-owned files such as `<workdir>/stealth.key`.
+    probe_dir = Path(
+        tempfile.mkdtemp(
+            prefix="uk_xver_probe_",
+            dir=str(parent_dir) if parent_dir is not None else None,
+        )
+    )
+
+    try:
+        key_bytes = bytearray(os.urandom(32))
+        key_bytes[0] &= 248
+        key_bytes[31] = (key_bytes[31] & 127) | 64
+        key_path = write_secret_file(probe_dir / "stealth.key", key_bytes.hex(), mode=0o600)
+        secret = make_secret()
+        last_err = ""
+        for candidate in STEALTH_P2_KEYS["xver_candidates"]:
+            cfg_text = build_server_toml(
+                listen="127.0.0.1:8443",
+                credentials=[
+                    {
+                        "key_id": "k1",
+                        "secret": secret,
+                        "short_id": "0011223344556677",
+                    }
+                ],
+                stealth={
+                    "mode": "reality",
+                    "private_key_path": str(key_path),
+                    "fallback_dest": "127.0.0.1:443",
+                    candidate: 1,
+                },
+            )
+            cfg_path = write_secret_file(
+                probe_dir / f"probe_{candidate}.toml", cfg_text, mode=0o600
+            )
+            proc = run_config_check(server_bin, cfg_path)
+            if proc.returncode == 0:
+                if ctx is not None:
+                    ctx.cache["stealth_xver_key"] = candidate
+                return str(candidate)
+            # uk-server redacts TOML unknown-field names via uk_proto::redact to
+            # "unknown field (redacted)" (or unredacted "unknown field `...`").
+            stderr_lower = proc.stderr.lower()
+            if "unknown field" in stderr_lower:
+                last_err = proc.stderr
+                continue
+            raise RuntimeError(
+                f"resolve_stealth_xver_key unexpected config-check failure for "
+                f"{candidate!r} (rc={proc.returncode}): {proc.stderr!r}"
+            )
+        raise RuntimeError(
+            f"{server_bin} does not support any stealth xver key in "
+            f"{STEALTH_P2_KEYS['xver_candidates']} (last stderr: {last_err!r})"
+        )
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+def resolve_keygen_in_flag(
+    server_bin: Path, ctx: Optional["TestContext"] = None
+) -> str:
+    """Probe `uk-server keygen --help` for the input key flag (`-i` / `--in-key`)."""
+    if ctx is not None and "keygen_in_flag" in ctx.cache:
+        return str(ctx.cache["keygen_in_flag"])
+    proc = _raise_if_process_crashed(
+        subprocess.run(
+            [str(server_bin), "keygen", "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10.0,
+            check=False,
+        ),
+        f"{server_bin.name} keygen --help",
+    )
+    help_text = proc.stdout + "\n" + proc.stderr
+    for candidate in STEALTH_P2_KEYS["keygen_in_candidates"]:
+        if re.search(rf"(?<!\S){re.escape(candidate)}(?:[\s,=]|$)", help_text):
+            if ctx is not None:
+                ctx.cache["keygen_in_flag"] = candidate
+            return str(candidate)
+    raise RuntimeError(
+        f"{server_bin} keygen --help does not advertise any flag in "
+        f"{STEALTH_P2_KEYS['keygen_in_candidates']}"
+    )
+
+
+def run_config_check(
+    bin_path: Path,
+    config_path: Path,
+    timeout: float = 10.0,
+    *,
+    require_stealth: bool = False,
+    log_format: Optional[str] = None,
+    extra_args: Sequence[str] = (),
+) -> subprocess.CompletedProcess:
+    cmd = [str(bin_path)]
+    if require_stealth:
+        cmd.append("--require-stealth")
+    if log_format is not None:
+        cmd.extend(["--log-format", log_format])
+    if extra_args:
+        cmd.extend(str(a) for a in extra_args)
+    cmd.extend(["--config", str(config_path), "config-check"])
+    return _raise_if_process_crashed(
+        subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        ),
+        f"{bin_path.name} config-check",
     )
 
 
@@ -517,21 +970,34 @@ def run_client_handshake(
     config_path: Path,
     log_format: str = "json",
     timeout: float = 15.0,
+    *,
+    require_stealth: bool = False,
+    extra_args: Sequence[str] = (),
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    cmd = [str(client_bin)]
+    if require_stealth:
+        cmd.append("--require-stealth")
+    if extra_args:
+        cmd.extend(str(a) for a in extra_args)
+    cmd.extend(
         [
-            str(client_bin),
             "--config",
             str(config_path),
             "--log-format",
             log_format,
             "handshake",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout,
-        check=False,
+        ]
+    )
+    return _raise_if_process_crashed(
+        subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        ),
+        f"{client_bin.name} handshake",
     )
 
 
@@ -557,6 +1023,8 @@ class _ManagedUkProcess:
             bufsize=1,
             env=merged_env,
         )
+        with _ACTIVE_RESOURCES_LOCK:
+            _ACTIVE_PROCS.add(self)
         self._cond = threading.Condition()
         self.logs: List[str] = []
         self.json_events: List[Dict[str, Any]] = []
@@ -638,6 +1106,31 @@ class _ManagedUkProcess:
                     )
                 self._cond.wait(timeout=min(0.1, rem))
 
+    def wait_for_log_predicate(
+        self,
+        predicate: Callable[[Dict[str, Any]], bool],
+        timeout: float = 10.0,
+        min_count: int = 1,
+    ) -> Dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                matches = [ev for ev in self.json_events if predicate(ev)]
+                if len(matches) >= min_count:
+                    return matches[-1]
+                if self.proc.poll() is not None and self._eof:
+                    raise RuntimeError(
+                        f"{self.name} exited (rc={self.proc.returncode}) before matching log predicate; logs:\n"
+                        + "\n".join(self.logs[-40:])
+                    )
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"{self.name} timed out waiting for log predicate; logs:\n"
+                        + "\n".join(self.logs[-40:])
+                    )
+                self._cond.wait(timeout=min(0.1, rem))
+
     def get_metrics(self) -> str:
         if not self.observability_listen:
             raise RuntimeError(f"{self.name} has no observability_listen configured")
@@ -685,21 +1178,25 @@ class _ManagedUkProcess:
         return rc
 
     def stop(self, timeout: float = 10.0) -> int:
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5.0)
-        rc = self.proc.returncode if self.proc.returncode is not None else -1
-        self._reader.join(timeout=2.0)
-        if self.proc.stdout is not None:
-            try:
-                self.proc.stdout.close()
-            except OSError:
-                pass
-        return rc
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5.0)
+            rc = self.proc.returncode if self.proc.returncode is not None else -1
+            self._reader.join(timeout=2.0)
+            if self.proc.stdout is not None:
+                try:
+                    self.proc.stdout.close()
+                except OSError:
+                    pass
+            return rc
+        finally:
+            with _ACTIVE_RESOURCES_LOCK:
+                _ACTIVE_PROCS.discard(self)
 
     def __enter__(self) -> "_ManagedUkProcess":
         return self
@@ -718,15 +1215,24 @@ class UkServerProcess(_ManagedUkProcess):
         observability_listen: Optional[str] = None,
         log_format: str = "json",
         env: Optional[Dict[str, str]] = None,
+        *,
+        require_stealth: bool = False,
+        extra_args: Sequence[str] = (),
     ) -> None:
-        cmd = [
-            str(server_bin),
-            "--config",
-            str(config_path),
-            "--log-format",
-            log_format,
-            "serve",
-        ]
+        cmd = [str(server_bin)]
+        if require_stealth:
+            cmd.append("--require-stealth")
+        if extra_args:
+            cmd.extend(str(a) for a in extra_args)
+        cmd.extend(
+            [
+                "--config",
+                str(config_path),
+                "--log-format",
+                log_format,
+                "serve",
+            ]
+        )
         super().__init__(
             cmd,
             observability_listen=observability_listen,
@@ -750,7 +1256,7 @@ class UkServerProcess(_ManagedUkProcess):
                     )
                     if status == 200:
                         return
-                except OSError:
+                except (OSError, http.client.HTTPException):
                     pass
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -769,25 +1275,42 @@ class UkClientProcess(_ManagedUkProcess):
         self,
         client_bin: Path,
         config_path: Path,
-        socks_listen: str,
+        socks_listen: Optional[str] = None,
         observability_listen: Optional[str] = None,
         log_format: str = "json",
         allow_non_loopback: bool = False,
         env: Optional[Dict[str, str]] = None,
+        *,
+        unix_socket: Optional[Union[str, Path]] = None,
+        socks_unix_socket: Optional[Union[str, Path]] = None,
+        require_stealth: bool = False,
+        extra_args: Sequence[str] = (),
     ) -> None:
+        eff_unix = unix_socket if unix_socket is not None else socks_unix_socket
         self.socks_listen = socks_listen
-        cmd = [
-            str(client_bin),
-            "--config",
-            str(config_path),
-            "--log-format",
-            log_format,
-            "socks5",
-            "--listen",
-            socks_listen,
-        ]
-        if allow_non_loopback:
-            cmd.append("--allow-non-loopback")
+        self.unix_socket = Path(eff_unix) if eff_unix is not None else None
+        cmd = [str(client_bin)]
+        if require_stealth:
+            cmd.append("--require-stealth")
+        if extra_args:
+            cmd.extend(str(a) for a in extra_args)
+        cmd.extend(
+            [
+                "--config",
+                str(config_path),
+                "--log-format",
+                log_format,
+                "socks5",
+            ]
+        )
+        if self.unix_socket is not None:
+            cmd.extend(["--unix-socket", str(self.unix_socket)])
+        else:
+            if socks_listen is None:
+                raise ValueError("socks_listen is required when unix_socket is None")
+            cmd.extend(["--listen", socks_listen])
+            if allow_non_loopback:
+                cmd.append("--allow-non-loopback")
         super().__init__(
             cmd,
             observability_listen=observability_listen,
@@ -799,6 +1322,12 @@ class UkClientProcess(_ManagedUkProcess):
         self, require_session: bool = False, timeout: float = 15.0
     ) -> None:
         self.wait_for_log_event("socks5.listen", timeout=timeout)
+        if self.unix_socket is not None:
+            wait_for_condition(
+                lambda: self.unix_socket.exists() if self.unix_socket is not None else False,
+                timeout=timeout,
+                desc=f"unix socket {self.unix_socket}",
+            )
         if not self.observability_listen:
             return
         deadline = time.monotonic() + timeout
@@ -814,7 +1343,7 @@ class UkClientProcess(_ManagedUkProcess):
                 status, _ = http_get(self.observability_listen, path=path, timeout=1.0)
                 if status == 200:
                     return
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 pass
             rem = deadline - time.monotonic()
             if rem <= 0:
@@ -984,6 +1513,7 @@ class LocalTcpEchoServer:
         self._cond = threading.Condition()
         self.total_received = 0
         self.per_conn_received: List[bytes] = []
+        self.transient_accept_errors: int = 0
         self._threads: List[threading.Thread] = []
         self._accept_thread = threading.Thread(
             target=self._accept_loop, name="uk-tcp-echo", daemon=True
@@ -1028,13 +1558,25 @@ class LocalTcpEchoServer:
             while not self._stop_event.is_set():
                 try:
                     events = sel.select(timeout=0.05)
-                except (OSError, ValueError):
+                except OSError as exc:
+                    if not self._stop_event.is_set() and exc.errno == errno.EINTR:
+                        continue
+                    break
+                except ValueError:
                     break
                 if not events:
                     continue
+                if self._stop_event.is_set():
+                    break
                 try:
                     conn, _addr = self._sock.accept()
-                except OSError:
+                except OSError as exc:
+                    if self._stop_event.is_set():
+                        break
+                    if _is_transient_accept_error(exc):
+                        self.transient_accept_errors += 1
+                        _logger.debug("LocalTcpEchoServer transient accept error: %s", exc)
+                        continue
                     break
                 t = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
                 self._threads.append(t)
@@ -1150,14 +1692,22 @@ class EphemeralWorkspace:
         self.path = Path(tempfile.mkdtemp(prefix=prefix))
         self.keep_artifacts = keep_artifacts
         self.stack = ExitStack()
+        self._closed = False
+        with _ACTIVE_RESOURCES_LOCK:
+            _ACTIVE_WORKSPACES.add(self)
 
     def __enter__(self) -> "EphemeralWorkspace":
         return self
 
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             self.stack.close()
         finally:
+            with _ACTIVE_RESOURCES_LOCK:
+                _ACTIVE_WORKSPACES.discard(self)
             if not self.keep_artifacts:
                 shutil.rmtree(self.path, ignore_errors=True)
 
@@ -1167,8 +1717,32 @@ class EphemeralWorkspace:
     def generate_certs(self, **kwargs: Any) -> CertBundle:
         return generate_test_certs(self.path, **kwargs)
 
+    def generate_cert_with_existing_key(
+        self,
+        existing_key: Union[Path, str],
+        ca_cert: Union[Path, str],
+        ca_key: Union[Path, str],
+        **kwargs: Any,
+    ) -> CertBundle:
+        return generate_cert_with_existing_key(
+            self.path, existing_key, ca_cert, ca_key, **kwargs
+        )
+
     def enter(self, resource: Any) -> Any:
         return self.stack.enter_context(resource)
+
+    def unix_socket_path(self, name: str = "s.sock") -> Path:
+        """Return a macOS AF_UNIX-safe (<=96B UTF-8) socket path cleaned up on exit."""
+        candidate = self.path / name
+        if len(str(candidate).encode("utf-8")) <= 96:
+            return candidate
+        uds_dir = Path(tempfile.mkdtemp(prefix="uk_u_", dir="/tmp"))
+        if not self.keep_artifacts:
+            self.stack.callback(shutil.rmtree, uds_dir, ignore_errors=True)
+        sock_path = uds_dir / name
+        if len(str(sock_path).encode("utf-8")) > 96:
+            sock_path = uds_dir / "s.sock"
+        return sock_path
 
 
 @dataclass
@@ -1177,6 +1751,12 @@ class TestContext:
     repo_root: Path
     keep_artifacts: bool = False
     verbose: bool = False
+    include_legacy_mask: bool = False
+    cache: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def _probe_cache(self) -> Dict[str, Any]:
+        return self.cache
 
     @property
     def server_bin(self) -> Path:
@@ -1200,3 +1780,45 @@ class E2ETestCase:
     fn: Callable[[TestContext], None]
     requirement: str = ""
     description: str = ""
+
+
+def self_test() -> None:
+    """Verify LocalTcpEchoServer._accept_loop survives transient accept() OSErrors."""
+    class _FaultInjectingListener:
+        def __init__(self, real_sock: socket.socket, errors: Sequence[OSError]) -> None:
+            self._real = real_sock
+            self._errors = list(errors)
+
+        def fileno(self) -> int:
+            return self._real.fileno()
+
+        def accept(self) -> Tuple[socket.socket, Any]:
+            if self._errors:
+                raise self._errors.pop(0)
+            return self._real.accept()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._real, name)
+
+    srv = LocalTcpEchoServer(echo=True)
+    srv._sock = _FaultInjectingListener(  # type: ignore[assignment]
+        srv._sock,
+        [
+            ConnectionAbortedError(errno.ECONNABORTED, "aborted"),
+            BlockingIOError(errno.EAGAIN, "again"),
+            InterruptedError(errno.EINTR, "interrupted"),
+        ],
+    )
+    with srv:
+        with socket.create_connection(("127.0.0.1", srv.port), timeout=2.0) as cli:
+            cli.settimeout(2.0)
+            cli.sendall(b"ECHO_OK")
+            got = cli.recv(64)
+            assert got == b"ECHO_OK", f"expected b'ECHO_OK', got {got!r}"
+        assert srv.transient_accept_errors == 3
+        assert srv._accept_thread.is_alive()
+
+
+if __name__ == "__main__":
+    self_test()
+    print("uk_harness self_test ok")

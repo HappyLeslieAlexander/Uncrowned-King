@@ -19,15 +19,37 @@ data:
   client.toml: |
     server_addr = "uncrowned-king-server.uncrowned-king.svc.cluster.local:9443"
     server_name = "server.example.com"
+    # Required for non-stealth TLS/QUIC. Optional in stealth reality, own_cert,
+    # and pinned_self_signed modes: remove/comment out ca_cert_path and omit
+    # ca.crt from the Secret if not providing custom roots (in reality mode,
+    # ca_cert_path is appended to webpki-roots; in own_cert mode, ca_cert_path
+    # overrides webpki-roots when present).
     ca_cert_path = "/etc/uncrowned-king/ca.crt"
     observability_listen = "__POD_IP__:9091"
-    relay_buffer_size = 16384
+    relay_buffer_size = 16364
     handshake_timeout_seconds = 10
     socks_handshake_timeout_seconds = 10
     tcp_open_timeout_seconds = 10
     udp_flow_idle_timeout_seconds = 60
     shutdown_timeout_seconds = 30
     max_socks_connections = 500
+    max_session_lifetime_seconds = 3600
+    # Keep one background carrier session open so /readyz stays 200 when idle
+    # and the ClusterIP Service + maxUnavailable=0 rollout do not deadlock.
+    keep_health_session = true
+  # Optional non-secret stealth TLS 1.3 transport settings (matches server [stealth]).
+  # NEVER put short_id in this ConfigMap: place short_id in Secret key
+  # `stealth-credentials.toml` below; stage-config appends it under `[stealth]`.
+  # Both pinned_self_signed and own_cert require non-empty pinned_cert_sha256 (forbidden in reality).
+  # TRUST BOUNDARY (own_cert): pin ONLY UK-dedicated leaf certificates (never pin fallback_dest's cert).
+  # stealth-public.toml: |
+  #   [stealth]
+  #   mode = "reality"
+  #   fingerprint = "chrome"
+  #   server_public_key = "<64-hex>"
+  #   spider_path = "/"
+  #   # For own_cert or pinned_self_signed modes:
+  #   # pinned_cert_sha256 = ["<64-hex>"]
 ---
 apiVersion: v1
 kind: Secret
@@ -41,6 +63,11 @@ stringData:
   credentials.toml: |
     key_id = "REPLACE_ME_CLIENT_KEY_ID"
     secret = "REPLACE_ME_WITH_A_LONG_RANDOM_SECRET_AT_LEAST_32_CHARS"
+  # Required when stealth-public.toml is present in the ConfigMap above; kept
+  # strictly inside this Secret (never in the ConfigMap):
+  # stealth-credentials.toml: |
+  #   short_id = "REPLACE_ME_16_HEX_SHORT_ID"
+  # Optional when [stealth] mode is "reality", "own_cert", or "pinned_self_signed" and ca_cert_path is omitted:
   ca.crt: |
     REPLACE_ME_WITH_PEM_CA_CERTIFICATE
 ---
@@ -83,12 +110,27 @@ spec:
           args:
             - |
               set -eu
+              umask 077
               mkdir -p /etc/uncrowned-king
-              cat /staging/config/client.toml /staging/secret/credentials.toml > /etc/uncrowned-king/client.toml
-              cp /staging/secret/ca.crt /etc/uncrowned-king/ca.crt
               case "${POD_IP}" in *:*) POD_HOST="[${POD_IP}]" ;; *) POD_HOST="${POD_IP}" ;; esac
-              sed -i "s/__POD_IP__/${POD_HOST}/g" /etc/uncrowned-king/client.toml
-              chmod 0600 /etc/uncrowned-king/client.toml /etc/uncrowned-king/ca.crt
+              sed "s|^observability_listen = \"__POD_IP__:|observability_listen = \"${POD_HOST}:|" /staging/config/client.toml > /etc/uncrowned-king/client.toml
+              printf '\n' >> /etc/uncrowned-king/client.toml
+              cat /staging/secret/credentials.toml >> /etc/uncrowned-king/client.toml
+              if [ -f /staging/config/stealth-public.toml ]; then
+                if [ ! -f /staging/secret/stealth-credentials.toml ]; then
+                  echo "missing /staging/secret/stealth-credentials.toml required for stealth mode" >&2
+                  exit 1
+                fi
+                printf '\n' >> /etc/uncrowned-king/client.toml
+                cat /staging/config/stealth-public.toml >> /etc/uncrowned-king/client.toml
+                printf '\n' >> /etc/uncrowned-king/client.toml
+                cat /staging/secret/stealth-credentials.toml >> /etc/uncrowned-king/client.toml
+              fi
+              chmod 0600 /etc/uncrowned-king/client.toml
+              if [ -f /staging/secret/ca.crt ]; then
+                cp /staging/secret/ca.crt /etc/uncrowned-king/ca.crt
+                chmod 0600 /etc/uncrowned-king/ca.crt
+              fi
           env:
             - name: POD_IP
               valueFrom:
@@ -129,6 +171,7 @@ spec:
           command:
             - "uk-client"
             - "socks5"
+            # - "--require-stealth"  # Uncomment to refuse plaintext uk/1 startup or SIGHUP reload
             - "--config"
             - "/etc/uncrowned-king/client.toml"
             - "--listen"
@@ -183,7 +226,7 @@ spec:
         - name: runtime-config
           emptyDir:
             medium: Memory
-            sizeLimit: 1Mi
+            sizeLimit: 8Mi
 ---
 apiVersion: v1
 kind: Service

@@ -13,12 +13,11 @@ missing or different ALPN as a connection error before accepting UK frames.
 UK frames must only be processed after the transport handshake completes. TLS
 0-RTT data must not be accepted as UK application data.
 
-Implementations may additionally wrap the carrier in the optional transport
-masking extension ([`masking-spec.md`](masking-spec.md)). Masking sits below
-TLS/QUIC and does not modify any frame, encoding, or requirement in this
-specification; with masking enabled the carrier connection additionally begins
-with the masking prelude/nonce (TCP) or masked datagrams (QUIC) defined there.
-The masking layer is out of scope for this frozen wire contract.
+Implementations supporting the UK v3 stealth TLS 1.3 carrier (`uk-stealth`)
+follow [`stealth-spec.md`](stealth-spec.md). The earlier v1/v2 stream-masking
+extension (`uk-mask`) is archived under
+[`archive/legacy-mask/`](../archive/legacy-mask/README.md) and is out of scope
+for this frozen v1.0 wire contract.
 
 ## 1. Common Encoding
 
@@ -326,3 +325,12 @@ varint error_code
 | `9` | `ERROR_PROTOCOL` |
 | `10` | `ERROR_TARGET_UNAVAILABLE` |
 | `11` | `ERROR_TARGET_TIMEOUT` |
+
+## 9. Protocol v3 Stealth Extensions (`protocol_revision = 3`)
+
+When operating over the stealth TLS 1.3 carrier (`[stealth]`, see [`stealth-spec.md`](stealth-spec.md)), peers use `protocol_revision = 3` and exporter label `EXPORTER-UK-v3` with two additional connection-scoped (`id = 0`) frame types and one additional setting key:
+
+- Frame `0x06` (`AUTH_ACK`, exact 32-byte payload): server mutual-authentication tag `HMAC-SHA256(secret, "UK-AUTH-v3-S2C" || exporter_32 || client_tag)`.
+- Frame `0x07` (`PADDING`, variable payload): opaque random padding bytes silently discarded by the receiver.
+- Setting `8` (`supports_padding`, boolean `0` or `1`): enables per-TCP-flow opening traffic shaping (`FlowShapingState`).
+- Client-speaks-first handshake: client transmits coalesced `[AUTH_RESPONSE(AuthResponseV3), SETTINGS(rev=3), PADDING]` immediately after TLS `Finished`; server verifies `AuthResponseV3` + `short_id`↔`key_id` binding + replay cache and responds with coalesced `[AUTH_ACK, SETTINGS(rev=3), PADDING]`.

@@ -35,10 +35,10 @@ max_buffered_bytes_per_session = 16777216 # 16MB
 max_buffered_bytes_per_flow = 8388608      # 8MB
 ```
 
-### 1.1.1 UDP 报文尺寸（默认 16 KiB）
+### 1.1.1 UDP 报文尺寸（默认 16364 B）
 
 UDP 数据报的有效载荷上限是 `data_frame_size = min(max_frame_size, relay_buffer_size)`，
-默认 `relay_buffer_size = 16384`（16 KiB）：超过该尺寸的 UDP 数据报会被**丢弃并记录
+默认 `relay_buffer_size = 16364`（约 16 KiB，即 TLS 1.3 单记录明文上限 16384 减去 20B 帧头上限，保证默认数据帧严格落入单个 TLS 记录）：超过该尺寸的 UDP 数据报会被**丢弃并记录
 `client.udp.datagram.too_large`**（计数的还有
 `uncrowned_king_client_udp_association_queue_full_total`，即目标队列溢出丢包），不会静默截断。
 DNS 等典型小报文不受影响；需要承载大 UDP 载荷（如 WireGuard/QUIC 隧道内再封装）的部署需
@@ -61,7 +61,7 @@ max_streams = 4096
 max_udp_flows = 2048
 
 # 减小单流缓冲，保证海量流不会耗尽服务端内存
-relay_buffer_size = 16384                  # 16KB
+relay_buffer_size = 16364                  # ~16KB (fits 1 TLS 1.3 record)
 max_buffered_bytes_per_flow = 1048576      # 1MB
 max_buffered_bytes_per_session = 16777216  # 16MB（硬上限 16MB）
 
@@ -71,10 +71,10 @@ udp_flow_idle_timeout_seconds = 30
 ```
 
 ### 1.3 弱网 / 跨国跨境链路场景
-- **传输载体建议**：优先选用 **QUIC 载体**。QUIC 基于 UDP，具备抗丢包能力、多路复用无队头阻塞（HOL Blocking）以及 0-RTT/1-RTT 极速连接特性。
+- **传输载体建议**：优先选用 **QUIC 载体**。QUIC 基于 UDP，具备抗丢包能力、多路复用无队头阻塞（HOL Blocking）以及 1-RTT 连接建立特性（按安全不变量强制禁用 0-RTT 应用数据）。
 - **QUIC 接收窗口调优**：对于高丢包但有较大带宽延时积（BDP）的跨国链路，建议将 `limits.quic_stream_receive_window` 调至 `4194304` (4MB)，并将 `limits.quic_connection_receive_window` 调至 `8388608` (8MB)，避免传输层过早触发 QUIC 流控窗口等待。
 - **UDP 流量优化**：利用 QUIC 原生 `DATAGRAM` 扩展转发 UDP，不引入流控与重传开销。
-- **已知限制：半开 TLS/TCP 载体上的 UDP 丢包窗口**：客户端只复用未被标记关闭的会话；一个"半开"载体（对端已不可达但尚未收到 RST/FIN，`is_closed()` 仍为 false）在检测落地前会把 UDP 报文写入已死的内核缓冲区并静默丢失。检测延迟有上界：QUIC 载体为 keep-alive 15s + idle timeout 60s；TLS/TCP 载体为 `idle_timeout_seconds / 2` 的 keepalive PING（服务端默认 300s 时最长约 150s）。对 UDP 可用性敏感的部署，优先使用 QUIC 载体，或调低服务端 `idle_timeout_seconds` 以缩短半开窗口。
+- **已知限制：半开 TLS/TCP 载体上的 UDP 丢包窗口**：客户端只复用未被标记关闭的会话；一个"半开"载体（对端已不可达但尚未收到 RST/FIN，`is_closed()` 仍为 false）在检测落地前会把 UDP 报文写入已死的内核缓冲区并静默丢失。检测延迟有上界：QUIC 载体为 keep-alive 15s + idle timeout 60s；TLS/TCP 载体在 `[0.35, 0.75] × idle_timeout_seconds` 随机间隔发送 keepalive PING 并等待 `idle_timeout_seconds / 2` 的 PONG 超时，最坏上界为 `1.25 × idle_timeout_seconds`（服务端默认 300s 时最长约 375s）。对 UDP 可用性敏感的部署，优先使用 QUIC 载体，或调低服务端 `idle_timeout_seconds` 以缩短半开窗口。
 
 ---
 
@@ -129,16 +129,11 @@ cargo bench
 cargo test -p uk-client --test tcp_relay_e2e -- --ignored --nocapture
 ```
 
-## 5. Transport masking interactions
+## 4. 隐身 TLS 1.3 载体（`[stealth]`）调优交互
 
-- **QUIC MTU**: with `masking.quic` enabled, MTU discovery's upper bound is
-  capped at 1440 (unmasked default 1452 minus the 12-byte per-segment nonce),
-  so masked datagrams never exceed the plain carrier's path-MTU budget. QUIC's
-  clamped initial/min MTU (1200) is unaffected; `1200 + 12` stays below every
-  realistic path MTU.
-- **Handshake budgets**: the masking prelude is read under
-  `handshake_timeout_seconds`; rejected connections are drained until the same
-  deadline, so raising it also lengthens the silent-drain window (bounded by
-  the 4 KiB / 64-read budget).
-- **Credential count**: see `docs/operations.md` — prelude verification is
-  linear in the credential count with no early exit.
+启用 `[stealth]`（`uk-stealth`，见 [`stealth-spec.md`](stealth-spec.md) 与 [`operations.md`](operations.md)）时需注意以下容量与行为边界（旧版 `uk-mask` 已归档至 `archive/legacy-mask/`）：
+
+- **仅限 TCP / 禁止叠加 QUIC**：`[stealth]` 严禁与 `quic_listen` 或 `quic://` 端点同时配置，以免未伪装的 `uk/1` QUIC Initial 暴露服务端身份。
+- **单 TLS 记录帧预算（`relay_buffer_size <= 16364`）**：默认 `relay_buffer_size = 16364`（`16384 - 20B` 帧头上限）可确保每条稳态流数据帧落入单个 TLS 1.3 记录，避免拆分产生可被统计识别的 `31–32B` 尾包；仅在确需更大 UDP 载荷且接受多记录拆分时才在两端同步调高。
+- **独立回退并发池与限速**：未通过隐藏 `ClientHello` 认证或触发重放保护的连接在进入 `fallback_dest` 中继前会立即释放预认证配额，改由 `stealth.max_fallback_connections`（默认 `1024`）、`fallback_connect_timeout_seconds`、`fallback_idle_timeout_seconds` 以及可选的 `limit_fallback_upload` / `limit_fallback_download` 令牌桶独立约束，不会挤占合法客户端握手席位，也不执行基于来源 IP 的封禁。
+- **凭证规模与重放缓存**：`short_id` 查找以常量时间线性遍历已配置凭证（避免时序侧信道），`StealthReplayCache` 容量由 `stealth.replay_capacity`（默认 `65536`）控制、保留窗口与 `replay_cache_window_seconds` 联动；多副本部署时每个 Pod 独立维护内存重放缓存。

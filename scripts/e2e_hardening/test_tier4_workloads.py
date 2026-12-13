@@ -51,6 +51,7 @@ try:
         derive_mask_keys,
         read_until_close,
     )
+    from .test_tier4_stealth_workloads import collect_tests as collect_stealth_tests
 except ImportError:
     from uk_harness import (
         E2ETestCase,
@@ -85,6 +86,7 @@ except ImportError:
         derive_mask_keys,
         read_until_close,
     )
+    from test_tier4_stealth_workloads import collect_tests as collect_stealth_tests
 
 
 def _close_sockets(sockets: List[socket.socket]) -> None:
@@ -1039,48 +1041,53 @@ def t4_06_graceful_shutdown_under_active_masked_workload(ctx: TestContext) -> No
         assert rc == 0, f"expected uk-server clean exit 0 on SIGTERM drain, got {rc}"
 
 
-def collect_tests(_ctx: TestContext) -> List[E2ETestCase]:
-    return [
-        E2ETestCase(
-            name="t4_01_concurrent_multi_client_masked_tcp_under_probes",
-            tier=4,
-            requirement="R1+R4+R5+R6",
-            fn=t4_01_concurrent_multi_client_masked_tcp_under_probes,
-            description="3 masked TCP clients (fade/full8/low7) run 18 concurrent HTTP transfers alongside 30 silent-reject probes.",
-        ),
-        E2ETestCase(
-            name="t4_02_concurrent_masked_quic_and_tcp_under_udp_batch",
-            tier=4,
-            requirement="R3+R5+R6",
-            fn=t4_02_concurrent_masked_quic_and_tcp_under_udp_batch,
-            description="Masked TCP + masked QUIC clients run concurrent HTTP + UDP bursts alongside 1,000 invalid UDP datagrams.",
-        ),
-        E2ETestCase(
-            name="t4_03_live_sighup_cert_and_key_rotation_under_load",
-            tier=4,
-            requirement="R4+R5+R6",
-            fn=t4_03_live_sighup_cert_and_key_rotation_under_load,
-            description="Active /slow masked stream survives SIGHUP TLS cert + key rotation while new k2 client connects.",
-        ),
-        E2ETestCase(
-            name="t4_04_multi_source_pre_auth_saturation_with_legit_client",
-            tier=4,
-            requirement="R1+R2+R6",
-            fn=t4_04_multi_source_pre_auth_saturation_with_legit_client,
-            description="Attacker sources saturate per_source=4 while legit 127.0.0.1 client continues relaying and /readyz stays 200.",
-        ),
-        E2ETestCase(
-            name="t4_05_pool_saturation_and_egress_policy_enforcement",
-            tier=4,
-            requirement="R4+R5+R6",
-            fn=t4_05_pool_saturation_and_egress_policy_enforcement,
-            description="max_carrier_sessions=2 multiplexes 8 allowed HTTP streams and 4 policy-denied targets (SOCKS5 0x02).",
-        ),
-        E2ETestCase(
-            name="t4_06_graceful_shutdown_under_active_masked_workload",
-            tier=4,
-            requirement="R4+R5",
-            fn=t4_06_graceful_shutdown_under_active_masked_workload,
-            description="3 active /slow masked streams finish cleanly with 100% SHA-256 parity on server SIGTERM.",
-        ),
-    ]
+def collect_tests(ctx: TestContext) -> List[E2ETestCase]:
+    cases: List[E2ETestCase] = list(collect_stealth_tests(ctx))
+    if getattr(ctx, "include_legacy_mask", False):
+        cases.extend(
+            [
+                E2ETestCase(
+                    name="t4_01_concurrent_multi_client_masked_tcp_under_probes",
+                    tier=4,
+                    requirement="R1+R4+R5+R6",
+                    fn=t4_01_concurrent_multi_client_masked_tcp_under_probes,
+                    description="3 masked TCP clients (fade/full8/low7) run 18 concurrent HTTP transfers alongside 30 silent-reject probes.",
+                ),
+                E2ETestCase(
+                    name="t4_02_concurrent_masked_quic_and_tcp_under_udp_batch",
+                    tier=4,
+                    requirement="R3+R5+R6",
+                    fn=t4_02_concurrent_masked_quic_and_tcp_under_udp_batch,
+                    description="Masked TCP + masked QUIC clients run concurrent HTTP + UDP bursts alongside 1,000 invalid UDP datagrams.",
+                ),
+                E2ETestCase(
+                    name="t4_03_live_sighup_cert_and_key_rotation_under_load",
+                    tier=4,
+                    requirement="R4+R5+R6",
+                    fn=t4_03_live_sighup_cert_and_key_rotation_under_load,
+                    description="Active /slow masked stream survives SIGHUP TLS cert + key rotation while new k2 client connects.",
+                ),
+                E2ETestCase(
+                    name="t4_04_multi_source_pre_auth_saturation_with_legit_client",
+                    tier=4,
+                    requirement="R1+R2+R6",
+                    fn=t4_04_multi_source_pre_auth_saturation_with_legit_client,
+                    description="Attacker sources saturate per_source=4 while legit 127.0.0.1 client continues relaying and /readyz stays 200.",
+                ),
+                E2ETestCase(
+                    name="t4_05_pool_saturation_and_egress_policy_enforcement",
+                    tier=4,
+                    requirement="R4+R5+R6",
+                    fn=t4_05_pool_saturation_and_egress_policy_enforcement,
+                    description="max_carrier_sessions=2 multiplexes 8 allowed HTTP streams and 4 policy-denied targets (SOCKS5 0x02).",
+                ),
+                E2ETestCase(
+                    name="t4_06_graceful_shutdown_under_active_masked_workload",
+                    tier=4,
+                    requirement="R4+R5",
+                    fn=t4_06_graceful_shutdown_under_active_masked_workload,
+                    description="3 active /slow masked streams finish cleanly with 100% SHA-256 parity on server SIGTERM.",
+                ),
+            ]
+        )
+    return cases

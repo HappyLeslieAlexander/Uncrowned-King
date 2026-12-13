@@ -1,34 +1,105 @@
+{{- include "uncrowned-king.validate_chart_toggles" . }}
 {{- /* A PDB with minAvailable >= 1 and a single replica blocks every
 voluntary disruption (node drains hang), so it is only rendered when the
-effective floor is at least two pods: HPA enabled, or replicaCount >= 2 for
-Deployments. DaemonSet clients always render: their pod count follows the
-node count. */}}
-{{- $serverEffectiveFloor := or .Values.server.autoscaling.enabled (ge (int (.Values.server.replicaCount | default 1)) 2) }}
-{{- if and .Values.server.enabled .Values.server.podDisruptionBudget.enabled $serverEffectiveFloor }}
+effective floor is at least two pods: HPA enabled with minReplicas >= 2,
+or replicaCount >= 2 for static Deployments. DaemonSet clients always render:
+their pod count follows the node count. */}}
+{{- $serverEnabled := and (kindIs "map" .Values.server) .Values.server.enabled }}
+{{- $clientEnabled := and (kindIs "map" .Values.client) .Values.client.enabled }}
+{{- $serverPdbEnabled := and $serverEnabled (kindIs "map" .Values.server.podDisruptionBudget) .Values.server.podDisruptionBudget.enabled }}
+{{- $serverMinReplicas := 1 }}
+{{- if $serverPdbEnabled }}
+{{- if and (kindIs "map" .Values.server.autoscaling) .Values.server.autoscaling.enabled }}
+{{- if and (hasKey .Values.server.autoscaling "minReplicas") (not (kindIs "invalid" .Values.server.autoscaling.minReplicas)) }}
+{{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.server.autoscaling.minReplicas "where" "server.autoscaling.minReplicas") }}
+{{- $serverMinReplicas = int64 .Values.server.autoscaling.minReplicas }}
+{{- end }}
+{{- else }}
+{{- $serverMinReplicas = 2 }}
+{{- if and (hasKey .Values.server "replicaCount") (not (kindIs "invalid" .Values.server.replicaCount)) }}
+{{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.server.replicaCount "where" "server.replicaCount") }}
+{{- $serverMinReplicas = int64 .Values.server.replicaCount }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $serverEffectiveFloor := ge $serverMinReplicas 2 }}
+{{- $renderServerPdb := and $serverPdbEnabled $serverEffectiveFloor }}
+{{- $clientPdbEnabled := and $clientEnabled (kindIs "map" .Values.client.podDisruptionBudget) .Values.client.podDisruptionBudget.enabled }}
+{{- $clientKind := "DaemonSet" }}
+{{- if and (kindIs "map" .Values.client) (hasKey .Values.client "kind") (not (kindIs "invalid" .Values.client.kind)) }}
+{{- $clientKind = .Values.client.kind }}
+{{- end }}
+{{- $clientReplicas := 1 }}
+{{- if $clientPdbEnabled }}
+{{- if or (not (kindIs "string" $clientKind)) (not (has $clientKind (list "DaemonSet" "Deployment"))) }}
+{{- fail (printf "client.kind must be DaemonSet or Deployment, got %q" (toString $clientKind)) }}
+{{- end }}
+{{- if and (eq $clientKind "Deployment") (hasKey .Values.client "replicaCount") (not (kindIs "invalid" .Values.client.replicaCount)) }}
+{{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.client.replicaCount "where" "client.replicaCount") }}
+{{- $clientReplicas = int64 .Values.client.replicaCount }}
+{{- end }}
+{{- end }}
+{{- if and $serverPdbEnabled (not (kindIs "invalid" .Values.server.podDisruptionBudget.minAvailable)) }}
+{{- include "uncrowned-king.validate_pdb_min_available" (dict "value" .Values.server.podDisruptionBudget.minAvailable "where" "server.podDisruptionBudget.minAvailable") }}
+{{- end }}
+{{- if and $clientPdbEnabled (not (kindIs "invalid" .Values.client.podDisruptionBudget.minAvailable)) }}
+{{- include "uncrowned-king.validate_pdb_min_available" (dict "value" .Values.client.podDisruptionBudget.minAvailable "where" "client.podDisruptionBudget.minAvailable") }}
+{{- end }}
+{{- if $renderServerPdb }}
+{{- $serverMinAvail := 1 }}
+{{- if not (kindIs "invalid" .Values.server.podDisruptionBudget.minAvailable) }}
+{{- $serverMinAvail = .Values.server.podDisruptionBudget.minAvailable }}
+{{- end }}
+{{- if kindIs "string" $serverMinAvail }}
+{{- $pct := atoi (trimSuffix "%" $serverMinAvail) }}
+{{- $required := div (add (mul $serverMinReplicas $pct) 99) 100 }}
+{{- if ge $required $serverMinReplicas }}
+{{- fail (printf "Configuration error: server.podDisruptionBudget.minAvailable (%s -> ceil(%d * %d / 100) = %d) must be less than effective minimum replicas (%d) so voluntary disruptions are not deadlocked" $serverMinAvail $serverMinReplicas $pct $required $serverMinReplicas) }}
+{{- end }}
+{{- else if ge (int64 $serverMinAvail) $serverMinReplicas }}
+{{- fail (printf "Configuration error: server.podDisruptionBudget.minAvailable (%d) must be less than effective minimum replicas (%d) so voluntary disruptions are not deadlocked" (int64 $serverMinAvail) $serverMinReplicas) }}
+{{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "uncrowned-king.server.fullname" . }}
+  name: {{ include "uncrowned-king.server.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
 spec:
-  minAvailable: {{ .Values.server.podDisruptionBudget.minAvailable | default 1 }}
+  minAvailable: {{ if kindIs "string" $serverMinAvail }}{{ $serverMinAvail | quote }}{{ else }}{{ int64 $serverMinAvail }}{{ end }}
   selector:
     matchLabels:
       {{- include "uncrowned-king.server.selectorLabels" . | nindent 6 }}
 {{- end }}
-{{- if and .Values.client.enabled .Values.client.podDisruptionBudget.enabled (or (eq (.Values.client.kind | default "DaemonSet") "DaemonSet") (ge (int (.Values.client.replicaCount | default 1)) 2)) }}
-{{- if and .Values.server.enabled .Values.server.podDisruptionBudget.enabled $serverEffectiveFloor }}
+{{- if and $clientPdbEnabled (or (eq $clientKind "DaemonSet") (ge $clientReplicas 2)) }}
+{{- $clientMinAvail := 1 }}
+{{- if not (kindIs "invalid" .Values.client.podDisruptionBudget.minAvailable) }}
+{{- $clientMinAvail = .Values.client.podDisruptionBudget.minAvailable }}
+{{- end }}
+{{- if kindIs "string" $clientMinAvail }}
+{{- if eq $clientKind "Deployment" }}
+{{- $pct := atoi (trimSuffix "%" $clientMinAvail) }}
+{{- $required := div (add (mul $clientReplicas $pct) 99) 100 }}
+{{- if ge $required $clientReplicas }}
+{{- fail (printf "Configuration error: client.podDisruptionBudget.minAvailable (%s -> ceil(%d * %d / 100) = %d) must be less than client.replicaCount (%d) so voluntary disruptions are not deadlocked" $clientMinAvail $clientReplicas $pct $required $clientReplicas) }}
+{{- end }}
+{{- else if eq $clientMinAvail "100%" }}
+{{- fail "Configuration error: client.podDisruptionBudget.minAvailable must be less than 100% (100% blocks all voluntary disruptions)" }}
+{{- end }}
+{{- else if and (eq $clientKind "Deployment") (ge (int64 $clientMinAvail) $clientReplicas) }}
+{{- fail (printf "Configuration error: client.podDisruptionBudget.minAvailable (%d) must be less than client.replicaCount (%d) so voluntary disruptions are not deadlocked" (int64 $clientMinAvail) $clientReplicas) }}
+{{- end }}
+{{- if $renderServerPdb }}
 ---
 {{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "uncrowned-king.client.fullname" . }}
+  name: {{ include "uncrowned-king.client.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
 spec:
-  minAvailable: {{ .Values.client.podDisruptionBudget.minAvailable | default 1 }}
+  minAvailable: {{ if kindIs "string" $clientMinAvail }}{{ $clientMinAvail | quote }}{{ else }}{{ int64 $clientMinAvail }}{{ end }}
   selector:
     matchLabels:
       {{- include "uncrowned-king.client.selectorLabels" . | nindent 6 }}

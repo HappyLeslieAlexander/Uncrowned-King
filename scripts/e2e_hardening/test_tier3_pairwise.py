@@ -58,6 +58,7 @@ try:
         encode_prelude,
         read_until_close,
     )
+    from .test_tier3_stealth_pairwise import collect_tests as collect_stealth_tests
 except ImportError:
     from uk_harness import (
         E2ETestCase,
@@ -95,6 +96,7 @@ except ImportError:
         encode_prelude,
         read_until_close,
     )
+    from test_tier3_stealth_pairwise import collect_tests as collect_stealth_tests
 
 
 def _assert_server_hello(received: bytes, context: str) -> None:
@@ -1279,76 +1281,81 @@ def t3_10_r3_r5_client_failover_blackholed_quic_to_coalesced_tcp(ctx: TestContex
             blackhole_udp.close()
 
 
-def collect_tests(_ctx: TestContext) -> List[E2ETestCase]:
-    return [
-        E2ETestCase(
-            name="t3_01_r1_r4_delayed_corrupt_hello_shared_deadline",
-            tier=3,
-            requirement="R1+R4",
-            fn=t3_01_r1_r4_delayed_corrupt_hello_shared_deadline,
-            description="Valid prelude + corrupt ClientHello delayed 1.2s into 2s deadline closes via RST within budget without burning counter.",
-        ),
-        E2ETestCase(
-            name="t3_02_r1_r2_source_saturation_with_concurrent_bad_hello",
-            tier=3,
-            requirement="R1+R2",
-            fn=t3_02_r1_r2_source_saturation_with_concurrent_bad_hello,
-            description="Source ::1 saturates max_pre_auth_per_source while 127.0.0.1 triggers R1 silent corrupt-hello without burning counter.",
-        ),
-        E2ETestCase(
-            name="t3_03_r1_r5_coalesced_client_vs_racing_replay",
-            tier=3,
-            requirement="R1+R5",
-            fn=t3_03_r1_r5_coalesced_client_vs_racing_replay,
-            description="Coalesced uk-client (>=76+5B) succeeds while replayed prelude+ClientHello is silently rejected with RST.",
-        ),
-        E2ETestCase(
-            name="t3_04_r2_r3_shared_pre_admission_tcp_and_quic",
-            tier=3,
-            requirement="R2+R3",
-            fn=t3_04_r2_r3_shared_pre_admission_tcp_and_quic,
-            description="Saturated TCP pre-admission causes masked QUIC incoming.ignore(); releasing 1 slot allows QUIC uk-client.",
-        ),
-        E2ETestCase(
-            name="t3_05_r2_r6_split_mode_with_pre_admission_and_zero_timeout",
-            tier=3,
-            requirement="R2+R6",
-            fn=t3_05_r2_r6_split_mode_with_pre_admission_and_zero_timeout,
-            description="Split mode (TCP unmasked, QUIC masked) + timeout=0 + pre-admission limit works and enforces limits.",
-        ),
-        E2ETestCase(
-            name="t3_06_r3_r6_masked_quic_sighup_cert_rotation",
-            tier=3,
-            requirement="R3+R6",
-            fn=t3_06_r3_r6_masked_quic_sighup_cert_rotation,
-            description="Masked QUIC retains masking and MTU across SIGHUP cert rotation.",
-        ),
-        E2ETestCase(
-            name="t3_07_r4_r5_coalesced_client_graceful_drain_sigterm",
-            tier=3,
-            requirement="R4+R5",
-            fn=t3_07_r4_r5_coalesced_client_graceful_drain_sigterm,
-            description="Coalesced masked uk-client active 256 KiB slow stream completes cleanly on server SIGTERM.",
-        ),
-        E2ETestCase(
-            name="t3_08_r1_r6_zero_timeout_masking_fallback_silent_hello",
-            tier=3,
-            requirement="R1+R6",
-            fn=t3_08_r1_r6_zero_timeout_masking_fallback_silent_hello,
-            description="handshake_timeout_seconds=0 with masking.enabled=true dwells >=4s on corrupt ClientHello without burning counter.",
-        ),
-        E2ETestCase(
-            name="t3_09_r5_r6_sighup_credential_rotation_coalesced_client",
-            tier=3,
-            requirement="R5+R6",
-            fn=t3_09_r5_r6_sighup_credential_rotation_coalesced_client,
-            description="SIGHUP adds credential k2 and coalesced k2 uk-client completes HTTP relay.",
-        ),
-        E2ETestCase(
-            name="t3_10_r3_r5_client_failover_blackholed_quic_to_coalesced_tcp",
-            tier=3,
-            requirement="R3+R5",
-            fn=t3_10_r3_r5_client_failover_blackholed_quic_to_coalesced_tcp,
-            description="Client fails over from blackholed quic:// to coalesced masked tls:// and completes curl transfer.",
-        ),
-    ]
+def collect_tests(ctx: TestContext) -> List[E2ETestCase]:
+    cases: List[E2ETestCase] = list(collect_stealth_tests(ctx))
+    if getattr(ctx, "include_legacy_mask", False):
+        cases.extend(
+            [
+                E2ETestCase(
+                    name="t3_01_r1_r4_delayed_corrupt_hello_shared_deadline",
+                    tier=3,
+                    requirement="R1+R4",
+                    fn=t3_01_r1_r4_delayed_corrupt_hello_shared_deadline,
+                    description="Valid prelude + corrupt ClientHello delayed 1.2s into 2s deadline closes via RST within budget without burning counter.",
+                ),
+                E2ETestCase(
+                    name="t3_02_r1_r2_source_saturation_with_concurrent_bad_hello",
+                    tier=3,
+                    requirement="R1+R2",
+                    fn=t3_02_r1_r2_source_saturation_with_concurrent_bad_hello,
+                    description="Source ::1 saturates max_pre_auth_per_source while 127.0.0.1 triggers R1 silent corrupt-hello without burning counter.",
+                ),
+                E2ETestCase(
+                    name="t3_03_r1_r5_coalesced_client_vs_racing_replay",
+                    tier=3,
+                    requirement="R1+R5",
+                    fn=t3_03_r1_r5_coalesced_client_vs_racing_replay,
+                    description="Coalesced uk-client (>=76+5B) succeeds while replayed prelude+ClientHello is silently rejected with RST.",
+                ),
+                E2ETestCase(
+                    name="t3_04_r2_r3_shared_pre_admission_tcp_and_quic",
+                    tier=3,
+                    requirement="R2+R3",
+                    fn=t3_04_r2_r3_shared_pre_admission_tcp_and_quic,
+                    description="Saturated TCP pre-admission causes masked QUIC incoming.ignore(); releasing 1 slot allows QUIC uk-client.",
+                ),
+                E2ETestCase(
+                    name="t3_05_r2_r6_split_mode_with_pre_admission_and_zero_timeout",
+                    tier=3,
+                    requirement="R2+R6",
+                    fn=t3_05_r2_r6_split_mode_with_pre_admission_and_zero_timeout,
+                    description="Split mode (TCP unmasked, QUIC masked) + timeout=0 + pre-admission limit works and enforces limits.",
+                ),
+                E2ETestCase(
+                    name="t3_06_r3_r6_masked_quic_sighup_cert_rotation",
+                    tier=3,
+                    requirement="R3+R6",
+                    fn=t3_06_r3_r6_masked_quic_sighup_cert_rotation,
+                    description="Masked QUIC retains masking and MTU across SIGHUP cert rotation.",
+                ),
+                E2ETestCase(
+                    name="t3_07_r4_r5_coalesced_client_graceful_drain_sigterm",
+                    tier=3,
+                    requirement="R4+R5",
+                    fn=t3_07_r4_r5_coalesced_client_graceful_drain_sigterm,
+                    description="Coalesced masked uk-client active 256 KiB slow stream completes cleanly on server SIGTERM.",
+                ),
+                E2ETestCase(
+                    name="t3_08_r1_r6_zero_timeout_masking_fallback_silent_hello",
+                    tier=3,
+                    requirement="R1+R6",
+                    fn=t3_08_r1_r6_zero_timeout_masking_fallback_silent_hello,
+                    description="handshake_timeout_seconds=0 with masking.enabled=true dwells >=4s on corrupt ClientHello without burning counter.",
+                ),
+                E2ETestCase(
+                    name="t3_09_r5_r6_sighup_credential_rotation_coalesced_client",
+                    tier=3,
+                    requirement="R5+R6",
+                    fn=t3_09_r5_r6_sighup_credential_rotation_coalesced_client,
+                    description="SIGHUP adds credential k2 and coalesced k2 uk-client completes HTTP relay.",
+                ),
+                E2ETestCase(
+                    name="t3_10_r3_r5_client_failover_blackholed_quic_to_coalesced_tcp",
+                    tier=3,
+                    requirement="R3+R5",
+                    fn=t3_10_r3_r5_client_failover_blackholed_quic_to_coalesced_tcp,
+                    description="Client fails over from blackholed quic:// to coalesced masked tls:// and completes curl transfer.",
+                ),
+            ]
+        )
+    return cases

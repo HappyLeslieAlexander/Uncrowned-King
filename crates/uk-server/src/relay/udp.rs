@@ -5,19 +5,21 @@ use tokio::{net::UdpSocket, time};
 use tracing::{debug, info, warn};
 use uk_auth::unix_now;
 use uk_proto::{
-    BoxedDatagramChannel, DatagramSendOutcome, ErrorCode, Frame, FrameType, TCP_CLOSE_ERROR,
-    Target, UDP_CLOSE_ERROR, UDP_CLOSE_NORMAL, UdpClose, UdpOpen, datagram,
+    BoxedDatagramChannel, DatagramSendOutcome, ErrorCode, ErrorPayload, Frame, FrameType,
+    TCP_CLOSE_ERROR, Target, UDP_CLOSE_ERROR, UDP_CLOSE_NORMAL, UdpClose, UdpOpen, datagram,
     is_client_initiated_flow_id,
 };
 
 use super::context::{
     AnyError, CarrierWriter, FlowPermit, FlowSlot, FlowTable, FlowToken, OpenFailure,
     OpenFlowCancel, OpenSlotRejection, RelaySessionContext, TargetFlowControl, UdpDataDisposition,
-    UdpOpenSlotRejection, UdpTargetFlow, remove_flow_slot, udp_target_flow_mut,
+    UdpOpenSlotRejection, UdpTargetFlow, claim_protocol_mismatch_slot, max_in_flight_open_tasks,
+    remove_flow_slot, udp_target_flow_mut,
 };
 use super::session::{
-    reject_invalid_udp_relay_flow_id, send_error, send_policy_denied, send_resource_limit,
-    validate_client_relay_flow_id, write_flow_frame_locked, write_frame_locked,
+    OpenCollisionResolution, close_collided_flow_slot, reject_invalid_udp_relay_flow_id,
+    send_error, send_policy_denied, send_resource_limit, validate_client_relay_flow_id,
+    write_flow_frame_locked, write_flow_terminal_frames_locked, write_frame_locked,
 };
 use super::tasks::{SessionTasks, UdpOpenTask, UdpReaderTask, spawn_udp_open, spawn_udp_reader};
 use super::tcp::{check_open_slot, send_tcp_close};
@@ -49,6 +51,16 @@ pub(crate) async fn handle_udp_open_frame(
     session_tasks: &mut SessionTasks,
 ) -> Result<(), AnyError> {
     context.metrics.record_flow_open_request(RelayProtocol::Udp);
+    if is_client_initiated_flow_id(frame.header.id)
+        && target_writers.contains_key(&frame.header.id)
+        && close_collided_flow_slot(context, frame.header.id, target_writers).await?
+            == OpenCollisionResolution::CollisionHandled
+    {
+        context
+            .metrics
+            .record_flow_open_failure(RelayProtocol::Udp, FlowOpenFailure::Protocol);
+        return Ok(());
+    }
     match check_udp_open_slot(
         frame.header.id,
         target_writers,
@@ -60,9 +72,6 @@ pub(crate) async fn handle_udp_open_frame(
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Udp, FlowOpenFailure::Protocol);
-            send_error(context.carrier_writer, frame.header.id, ErrorCode::Protocol).await?;
-            send_udp_close(context.carrier_writer, frame.header.id, UDP_CLOSE_ERROR).await?;
-            remove_flow_slot(target_writers, frame.header.id);
             return Ok(());
         }
         Err(UdpOpenSlotRejection::ResourceLimit | UdpOpenSlotRejection::UdpFlowLimit) => {
@@ -88,6 +97,16 @@ pub(crate) async fn handle_udp_open_frame(
             flow_id,
             security_generation = policy.generation
         );
+        let max_open =
+            max_in_flight_open_tasks(context.limits.max_streams, context.global_flows.limit());
+        if session_tasks.tracked_open_tasks() >= max_open {
+            context
+                .metrics
+                .record_flow_open_failure(RelayProtocol::Udp, FlowOpenFailure::ResourceLimit);
+            send_resource_limit(context.carrier_writer, flow_id).await?;
+            send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
+            return Ok(());
+        }
         let Some(flow_permit) = context.global_flows.try_acquire() else {
             context
                 .metrics
@@ -97,8 +116,7 @@ pub(crate) async fn handle_udp_open_frame(
             return Ok(());
         };
         let cancel = OpenFlowCancel::with_permit(context.flow_tokens.next(), Some(flow_permit));
-        target_writers.insert(flow_id, FlowSlot::OpeningUdp(cancel.clone()));
-        spawn_udp_open(
+        let task_handle = spawn_udp_open(
             session_tasks,
             UdpOpenTask {
                 flow_id,
@@ -106,12 +124,16 @@ pub(crate) async fn handle_udp_open_frame(
                 identity: context.identity.clone(),
                 policy_set: policy.policy_set,
                 open_dial_limiter: context.open_dial_limiter.clone(),
+                dns_limiter: context.dns_limiter.clone(),
                 target_connect_timeout: context.limits.target_connect_timeout,
+                privacy_log: context.limits.privacy_log,
                 event_tx: context.event_tx.clone(),
                 shutdown: context.shutdown.clone(),
-                cancel,
+                cancel: cancel.clone(),
             },
         );
+        cancel.attach_task_handle(task_handle);
+        target_writers.insert(flow_id, FlowSlot::OpeningUdp(cancel));
     }
     Ok(())
 }
@@ -180,14 +202,15 @@ pub(crate) async fn handle_udp_data_frame(
             send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
         }
         UdpDataDisposition::TcpFlow => {
-            send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
-            send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await?;
-            remove_flow_slot(target_writers, flow_id);
+            if claim_protocol_mismatch_slot(target_writers, flow_id) {
+                send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
+                send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await?;
+            }
         }
         UdpDataDisposition::OpeningFlow => {
+            remove_flow_slot(target_writers, flow_id);
             send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
             send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
-            remove_flow_slot(target_writers, flow_id);
         }
         UdpDataDisposition::ForwardPayload => {
             forward_udp_data_frame(flow_id, frame.payload, context, target_writers).await?;
@@ -217,15 +240,22 @@ pub(crate) async fn forward_udp_data_frame(
             debug!(event = "udp.target.send_buffer_full", flow_id);
         }
         Err(err) => {
-            warn!(event = "udp.target.write.error", flow_id, error = %err);
-            remove_flow_slot(target_writers, flow_id);
-            send_error(
-                context.carrier_writer,
-                flow_id,
-                ErrorCode::TargetUnavailable,
-            )
-            .await?;
-            send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
+            let won_terminal_error = target.control.try_abort_for_error();
+            let flow_control = target.control.clone();
+            if won_terminal_error {
+                warn!(event = "udp.target.write.error", flow_id, error = %err);
+                remove_flow_slot(target_writers, flow_id);
+                send_error(
+                    context.carrier_writer,
+                    flow_id,
+                    ErrorCode::TargetUnavailable,
+                )
+                .await?;
+                send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
+                flow_control.finish_terminal_error();
+            } else if !flow_control.is_sending_terminal_error() {
+                remove_flow_slot(target_writers, flow_id);
+            }
         }
     }
     Ok(())
@@ -242,6 +272,10 @@ pub(crate) fn forward_udp_datagram(
     context: &RelaySessionContext<'_>,
     target_writers: &mut FlowTable,
 ) {
+    if context.datagrams.is_none() {
+        debug!(event = "udp.datagram.disabled", flow_id);
+        return;
+    }
     let Some(target) = udp_target_flow_mut(target_writers, flow_id) else {
         debug!(event = "udp.datagram.unknown_flow", flow_id);
         return;
@@ -282,7 +316,16 @@ pub(crate) async fn handle_udp_close_frame(
             return Err(err.into());
         }
     };
-    let mut should_send_tcp_close = false;
+    if matches!(
+        target_writers.get(&flow_id),
+        Some(FlowSlot::OpeningTcp(_) | FlowSlot::Tcp(_))
+    ) {
+        if claim_protocol_mismatch_slot(target_writers, flow_id) {
+            send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
+            send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await?;
+        }
+        return Ok(());
+    }
     let should_remove = match target_writers.get_mut(&flow_id) {
         Some(FlowSlot::OpeningUdp(_)) => true,
         Some(FlowSlot::Udp(target)) => {
@@ -291,16 +334,8 @@ pub(crate) async fn handle_udp_close_frame(
             }
             true
         }
-        Some(FlowSlot::OpeningTcp(_) | FlowSlot::Tcp(_)) => {
-            send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
-            should_send_tcp_close = true;
-            true
-        }
-        None => false,
+        Some(FlowSlot::OpeningTcp(_) | FlowSlot::Tcp(_)) | None => false,
     };
-    if should_send_tcp_close {
-        send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await?;
-    }
     if should_remove {
         remove_flow_slot(target_writers, flow_id);
     }
@@ -326,9 +361,27 @@ pub(crate) async fn close_idle_udp_flows(
         .collect::<Vec<_>>();
 
     for flow_id in expired {
-        send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_NORMAL).await?;
-        remove_flow_slot(target_writers, flow_id);
-        info!(event = "udp.idle_timeout", flow_id);
+        let should_send_close = match target_writers.get(&flow_id) {
+            Some(FlowSlot::Udp(target)) => {
+                if target.control.try_abort() {
+                    remove_flow_slot(target_writers, flow_id);
+                    true
+                } else if target.control.is_sending_terminal_error() {
+                    // Concurrent `UdpReader` won `try_abort_for_error()` and is
+                    // emitting `[ERROR, UDP_CLOSE(ERROR)]`; leave cleanup to
+                    // `FlowEvent::UdpReadClosed` so we never emit duplicate close frames.
+                    false
+                } else {
+                    remove_flow_slot(target_writers, flow_id);
+                    false
+                }
+            }
+            _ => false,
+        };
+        if should_send_close {
+            send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_NORMAL).await?;
+            info!(event = "udp.idle_timeout", flow_id);
+        }
     }
     Ok(())
 }
@@ -427,7 +480,7 @@ pub(crate) async fn accept_open_udp_target(
         context.global_buffer.clone(),
     );
     let token = context.flow_tokens.next();
-    send_udp_data(context.carrier_writer, flow_id, Bytes::new(), &flow_control).await?;
+    let _ = send_udp_data(context.carrier_writer, flow_id, Bytes::new(), &flow_control).await?;
     let target_flow = UdpTargetFlow::new(token, Arc::clone(&target_socket), flow_control.clone())
         .track_metrics(context.metrics.begin_flow(RelayProtocol::Udp))
         .with_flow_permit(flow_permit);
@@ -442,10 +495,15 @@ pub(crate) async fn accept_open_udp_target(
             datagrams: context.datagrams.clone(),
             event_tx: context.event_tx.clone(),
             shutdown: context.shutdown.clone(),
-            data_frame_size: context.limits.data_frame_size,
+            max_frame_size: context.limits.outbound_max_frame_size(),
+            allow_stream_fallback: context.limits.peer_supports_udp_stream_fallback,
         },
     );
-    info!(event = "udp.open", flow_id, target = %target.log_safe());
+    if context.limits.privacy_log {
+        info!(event = "udp.open", flow_id);
+    } else {
+        info!(event = "udp.open", flow_id, target = %target.log_safe());
+    }
     Ok(target_flow)
 }
 
@@ -455,12 +513,17 @@ pub(crate) async fn reject_udp_open_failure(
     failure: OpenFailure,
     context: &RelaySessionContext<'_>,
 ) -> Result<(), AnyError> {
+    let privacy_log = context.limits.privacy_log;
     match failure {
         OpenFailure::PolicyDenied => {
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Udp, FlowOpenFailure::PolicyDenied);
-            warn!(event = "udp.policy.denied", flow_id, target = %target.log_safe());
+            if privacy_log {
+                warn!(event = "udp.policy.denied", flow_id);
+            } else {
+                warn!(event = "udp.policy.denied", flow_id, target = %target.log_safe());
+            }
             send_policy_denied(context.carrier_writer, flow_id).await?;
             send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_NORMAL).await?;
         }
@@ -468,7 +531,11 @@ pub(crate) async fn reject_udp_open_failure(
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Udp, FlowOpenFailure::ResourceLimit);
-            warn!(event = "udp.open.dial_limit", flow_id, target = %target.log_safe());
+            if privacy_log {
+                warn!(event = "udp.open.dial_limit", flow_id);
+            } else {
+                warn!(event = "udp.open.dial_limit", flow_id, target = %target.log_safe());
+            }
             send_resource_limit(context.carrier_writer, flow_id).await?;
             send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
         }
@@ -476,12 +543,16 @@ pub(crate) async fn reject_udp_open_failure(
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Udp, FlowOpenFailure::TargetUnavailable);
-            warn!(
-                event = "udp.target.unavailable",
-                flow_id,
-                target = %target.log_safe(),
-                error = %err
-            );
+            if privacy_log {
+                warn!(event = "udp.target.unavailable", flow_id, error = %err);
+            } else {
+                warn!(
+                    event = "udp.target.unavailable",
+                    flow_id,
+                    target = %target.log_safe(),
+                    error = %err
+                );
+            }
             send_error(
                 context.carrier_writer,
                 flow_id,
@@ -494,7 +565,11 @@ pub(crate) async fn reject_udp_open_failure(
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Udp, FlowOpenFailure::TargetTimeout);
-            warn!(event = "udp.target.timeout", flow_id, target = %target.log_safe());
+            if privacy_log {
+                warn!(event = "udp.target.timeout", flow_id);
+            } else {
+                warn!(event = "udp.target.timeout", flow_id, target = %target.log_safe());
+            }
             send_error(context.carrier_writer, flow_id, ErrorCode::TargetTimeout).await?;
             send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
         }
@@ -506,39 +581,57 @@ pub(crate) async fn reject_udp_open_failure(
 pub(crate) enum UdpEmit {
     /// The payload was sent (via QUIC DATAGRAM or a `UDP_DATA` frame).
     Sent,
+    /// The flow was already aborted or removed before writing to the carrier,
+    /// so the payload was discarded without emitting any wire bytes.
+    DiscardedAborted,
     /// The payload exceeded both the datagram size and the frame limit and was
     /// dropped, as UDP permits.
     DroppedTooLarge,
+    /// Native datagrams could not carry the payload and the peer disabled
+    /// `UDP_DATA` stream fallback via `SETTINGS`.
+    DroppedFallbackDisabled,
 }
 
 /// Sends one target-to-client UDP payload, preferring the QUIC DATAGRAM path
 /// and falling back to a reliable `UDP_DATA` frame when datagrams are
-/// unavailable or the payload is too large for the current datagram size.
+/// unavailable or the payload is too large for the current datagram size,
+/// unless the peer disabled UDP-over-stream fallback in `SETTINGS`.
 pub(crate) async fn emit_udp_to_client(
     carrier_writer: &CarrierWriter,
     datagrams: Option<&BoxedDatagramChannel>,
     flow_id: u64,
     payload: &[u8],
-    data_frame_size: usize,
+    max_frame_size: usize,
+    allow_stream_fallback: bool,
     flow_control: &TargetFlowControl,
 ) -> Result<UdpEmit, AnyError> {
+    if flow_control.is_aborted() || flow_control.is_slot_removed() {
+        return Ok(UdpEmit::DiscardedAborted);
+    }
     if let Some(channel) = datagrams {
         match try_send_udp_datagram(channel, flow_id, payload) {
             DatagramAttempt::Sent => return Ok(UdpEmit::Sent),
             DatagramAttempt::FallBack => {}
         }
     }
-    if udp_payload_exceeds_frame_limit(payload.len(), data_frame_size) {
+    if !allow_stream_fallback {
+        return Ok(UdpEmit::DroppedFallbackDisabled);
+    }
+    if udp_payload_exceeds_frame_limit(payload.len(), max_frame_size) {
         return Ok(UdpEmit::DroppedTooLarge);
     }
-    send_udp_data(
+    if send_udp_data(
         carrier_writer,
         flow_id,
         Bytes::copy_from_slice(payload),
         flow_control,
     )
-    .await?;
-    Ok(UdpEmit::Sent)
+    .await?
+    {
+        Ok(UdpEmit::Sent)
+    } else {
+        Ok(UdpEmit::DiscardedAborted)
+    }
 }
 
 pub(crate) enum DatagramAttempt {
@@ -584,9 +677,24 @@ pub(crate) async fn send_udp_data(
     flow_id: u64,
     payload: Bytes,
     flow_control: &TargetFlowControl,
-) -> Result<(), AnyError> {
+) -> Result<bool, AnyError> {
     let frame = Frame::new(FrameType::UdpData, 0, flow_id, payload)?;
     write_flow_frame_locked(writer, &frame, flow_control).await
+}
+
+pub(crate) async fn send_flow_terminal_udp_error(
+    writer: &CarrierWriter,
+    flow_id: u64,
+    code: ErrorCode,
+    flow_control: &TargetFlowControl,
+) -> Result<(), AnyError> {
+    let mut err_payload = BytesMut::new();
+    ErrorPayload::new(code).encode(&mut err_payload)?;
+    let err_frame = Frame::new(FrameType::Error, 0, flow_id, err_payload.freeze())?;
+    let mut close_payload = BytesMut::new();
+    UdpClose::new(UDP_CLOSE_ERROR).encode(&mut close_payload)?;
+    let close_frame = Frame::new(FrameType::UdpClose, 0, flow_id, close_payload.freeze())?;
+    write_flow_terminal_frames_locked(writer, &[err_frame, close_frame], flow_control).await
 }
 
 pub(crate) async fn send_udp_close(

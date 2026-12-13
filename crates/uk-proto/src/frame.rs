@@ -69,6 +69,10 @@ pub enum FrameType {
     Ping = 0x04,
     /// Pong keepalive response.
     Pong = 0x05,
+    /// Server mutual authentication acknowledgement (v3.0).
+    AuthAck = 0x06,
+    /// Traffic-shaping padding frame silently discarded by the receiver (v3.0).
+    Padding = 0x07,
     /// Open a TCP flow.
     TcpOpen = 0x10,
     /// TCP flow data.
@@ -99,6 +103,8 @@ impl TryFrom<u8> for FrameType {
             0x03 => Ok(Self::Settings),
             0x04 => Ok(Self::Ping),
             0x05 => Ok(Self::Pong),
+            0x06 => Ok(Self::AuthAck),
+            0x07 => Ok(Self::Padding),
             0x10 => Ok(Self::TcpOpen),
             0x11 => Ok(Self::TcpData),
             0x12 => Ok(Self::TcpClose),
@@ -185,17 +191,22 @@ impl FrameHeader {
         }
 
         match frame_type {
+            FrameType::AuthAck if length != 32 => {
+                return Err(ProtocolError::InvalidFrame(
+                    "invalid auth ack frame payload length",
+                ));
+            }
             FrameType::TcpClose | FrameType::UdpClose if length != 2 => {
                 return Err(ProtocolError::InvalidFrame(
                     "invalid close frame payload length",
                 ));
             }
-            FrameType::TcpOpen if !(6..=262).contains(&length) => {
+            FrameType::TcpOpen if !(7..=262).contains(&length) => {
                 return Err(ProtocolError::InvalidFrame(
                     "invalid tcp open frame payload length",
                 ));
             }
-            FrameType::UdpOpen if !(4..=260).contains(&length) => {
+            FrameType::UdpOpen if !(5..=260).contains(&length) => {
                 return Err(ProtocolError::InvalidFrame(
                     "invalid udp open frame payload length",
                 ));
@@ -260,19 +271,45 @@ impl Frame {
     }
 
     /// Decodes one complete frame from `src`.
+    ///
+    /// Handles both contiguous and multi-chunk [`Buf`] implementations without
+    /// consuming bytes when the frame is truncated or malformed.
     pub fn decode(src: &mut impl Buf, limits: FrameLimits) -> ProtocolResult<Self> {
-        let mut cursor = std::io::Cursor::new(src.chunk());
+        let mut header_buf = [0_u8; FrameHeader::MAX_ENCODED_LEN];
+        let peek_len = peek_header_bytes(src, &mut header_buf);
+        let mut cursor = &header_buf[..peek_len];
         let header = FrameHeader::decode(&mut cursor, limits)?;
-        let header_len = src.chunk().len() - cursor.remaining();
+        let header_len = peek_len - cursor.len();
         let payload_len =
             usize::try_from(header.length).map_err(|_| ProtocolError::InvalidVarint)?;
-        if src.remaining() < header_len + payload_len {
+        let total_len = header_len
+            .checked_add(payload_len)
+            .ok_or(ProtocolError::InvalidVarint)?;
+        if src.remaining() < total_len {
             return Err(ProtocolError::Truncated);
         }
         src.advance(header_len);
         let payload = src.copy_to_bytes(payload_len);
         Ok(Self { header, payload })
     }
+}
+
+/// Peeks up to [`FrameHeader::MAX_ENCODED_LEN`] bytes from `src` across chunk
+/// boundaries without advancing `src`.
+fn peek_header_bytes(src: &impl Buf, dst: &mut [u8; FrameHeader::MAX_ENCODED_LEN]) -> usize {
+    let mut slices = [std::io::IoSlice::new(&[]); FrameHeader::MAX_ENCODED_LEN];
+    let count = src.chunks_vectored(&mut slices);
+    let mut copied = 0;
+    for slice in &slices[..count] {
+        let remaining = dst.len() - copied;
+        if remaining == 0 {
+            break;
+        }
+        let take = slice.len().min(remaining);
+        dst[copied..copied + take].copy_from_slice(&slice[..take]);
+        copied += take;
+    }
+    copied
 }
 
 /// Validates a connection-scoped frame type and id.
@@ -379,22 +416,40 @@ mod tests {
             ))
         );
 
-        // TcpOpen with length < 6 (minimum domain form: type + len + "a" + port + flags)
-        let mut bytes = Bytes::from_static(&[0x01, 0x10, 0x00, 0x00, 0x01, 0x05]);
+        // TcpOpen with length < 7 (minimum domain form: type + len + "a" + port + flags = 7)
+        for bad_len in [5_u8, 6] {
+            let mut bytes = Bytes::from(vec![0x01, 0x10, 0x00, 0x00, 0x01, bad_len]);
+            assert_eq!(
+                FrameHeader::decode(&mut bytes, FrameLimits::default()),
+                Err(ProtocolError::InvalidFrame(
+                    "invalid tcp open frame payload length"
+                ))
+            );
+        }
+        let mut tcp_open_min = Bytes::from_static(&[0x01, 0x10, 0x00, 0x00, 0x01, 0x07]);
         assert_eq!(
-            FrameHeader::decode(&mut bytes, FrameLimits::default()),
-            Err(ProtocolError::InvalidFrame(
-                "invalid tcp open frame payload length"
-            ))
+            FrameHeader::decode(&mut tcp_open_min, FrameLimits::default())
+                .unwrap()
+                .length,
+            7
         );
 
-        // UdpOpen with length < 4 (minimum domain form: type + len + "a" + port)
-        let mut bytes = Bytes::from_static(&[0x01, 0x20, 0x00, 0x00, 0x01, 0x03]);
+        // UdpOpen with length < 5 (minimum domain form: type + len + "a" + port = 5)
+        for bad_len in [3_u8, 4] {
+            let mut bytes = Bytes::from(vec![0x01, 0x20, 0x00, 0x00, 0x01, bad_len]);
+            assert_eq!(
+                FrameHeader::decode(&mut bytes, FrameLimits::default()),
+                Err(ProtocolError::InvalidFrame(
+                    "invalid udp open frame payload length"
+                ))
+            );
+        }
+        let mut udp_open_min = Bytes::from_static(&[0x01, 0x20, 0x00, 0x00, 0x01, 0x05]);
         assert_eq!(
-            FrameHeader::decode(&mut bytes, FrameLimits::default()),
-            Err(ProtocolError::InvalidFrame(
-                "invalid udp open frame payload length"
-            ))
+            FrameHeader::decode(&mut udp_open_min, FrameLimits::default())
+                .unwrap()
+                .length,
+            5
         );
 
         // Error with length == 0
@@ -473,6 +528,105 @@ mod tests {
         assert_eq!(
             FrameHeader::decode(&mut bytes, FrameLimits::default()),
             Err(ProtocolError::InvalidVarint)
+        );
+    }
+
+    #[test]
+    fn validates_v3_auth_ack_and_padding_frames() {
+        // AuthAck (0x06) accepts exact 32-byte payload and rejects 0, 31, 33.
+        let mut ack_ok = Bytes::from_static(&[0x01, 0x06, 0x00, 0x00, 0x00, 32]);
+        let hdr = FrameHeader::decode(&mut ack_ok, FrameLimits::default()).unwrap();
+        assert_eq!(hdr.frame_type, FrameType::AuthAck);
+        assert_eq!(hdr.length, 32);
+
+        for bad_len in [0_u8, 31, 33] {
+            let mut bad = Bytes::from(vec![0x01, 0x06, 0x00, 0x00, 0x00, bad_len]);
+            assert_eq!(
+                FrameHeader::decode(&mut bad, FrameLimits::default()),
+                Err(ProtocolError::InvalidFrame(
+                    "invalid auth ack frame payload length"
+                ))
+            );
+        }
+
+        let ack_frame =
+            Frame::new(FrameType::AuthAck, 0, 0, Bytes::from(vec![0xaa_u8; 32])).unwrap();
+        assert_eq!(
+            validate_connection_frame(&ack_frame, FrameType::AuthAck),
+            Ok(())
+        );
+        let ack_nonzero =
+            Frame::new(FrameType::AuthAck, 0, 1, Bytes::from(vec![0xaa_u8; 32])).unwrap();
+        assert_eq!(
+            validate_connection_frame(&ack_nonzero, FrameType::AuthAck),
+            Err(ProtocolError::InvalidFrame(
+                "connection frame id must be zero"
+            ))
+        );
+
+        // Padding (0x07) decodes and requires connection id == 0.
+        let pad_frame =
+            Frame::new(FrameType::Padding, 0, 0, Bytes::from(vec![0x55_u8; 64])).unwrap();
+        let mut encoded = pad_frame.encode().unwrap();
+        let decoded = Frame::decode(&mut encoded, FrameLimits::default()).unwrap();
+        assert_eq!(decoded, pad_frame);
+        assert_eq!(
+            validate_connection_frame(&decoded, FrameType::Padding),
+            Ok(())
+        );
+
+        let pad_nonzero = Frame::new(FrameType::Padding, 0, 3, Bytes::from_static(b"pad")).unwrap();
+        assert_eq!(
+            validate_connection_frame(&pad_nonzero, FrameType::Padding),
+            Err(ProtocolError::InvalidFrame(
+                "connection frame id must be zero"
+            ))
+        );
+    }
+
+    #[test]
+    fn frame_decode_handles_non_contiguous_chained_buf() {
+        // Use a multi-byte varint flow_id (1000 -> 2 bytes) and payload length (70 -> 2 bytes)
+        // so the frame header is 8 bytes long and split across multiple chunks.
+        let payload = Bytes::from(vec![0x5a_u8; 70]);
+        let frame = Frame::new(FrameType::TcpData, 0, 1000, payload).unwrap();
+        let wire = frame.encode().unwrap();
+
+        // Split the 8-byte header across 4 chunks (including mid-varint splits)
+        // and the payload across 2 more chunks.
+        let mut chained = wire
+            .slice(0..2)
+            .chain(wire.slice(2..5))
+            .chain(wire.slice(5..7))
+            .chain(wire.slice(7..15))
+            .chain(wire.slice(15..));
+
+        let decoded = Frame::decode(&mut chained, FrameLimits::default()).unwrap();
+        assert_eq!(decoded, frame);
+        assert!(!chained.has_remaining());
+    }
+
+    #[test]
+    fn frame_decode_non_contiguous_truncation_leaves_buf_intact() {
+        let frame =
+            Frame::new(FrameType::TcpData, 0, 1000, Bytes::from(vec![0x33_u8; 32])).unwrap();
+        let wire = frame.encode().unwrap();
+        // Provide complete 7-byte header across 3 chunks, but truncate payload.
+        let truncated = wire.slice(..20);
+        let mut chained = truncated
+            .slice(0..2)
+            .chain(truncated.slice(2..5))
+            .chain(truncated.slice(5..));
+        let initial_remaining = chained.remaining();
+
+        assert_eq!(
+            Frame::decode(&mut chained, FrameLimits::default()),
+            Err(ProtocolError::Truncated)
+        );
+        assert_eq!(
+            chained.remaining(),
+            initial_remaining,
+            "truncated non-contiguous decode must not consume any bytes"
         );
     }
 }

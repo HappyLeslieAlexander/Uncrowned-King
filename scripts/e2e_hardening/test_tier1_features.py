@@ -1819,53 +1819,66 @@ def t1_r6_06_replay_metric_separated_from_auth_metric(ctx: TestContext) -> None:
 # Test Discovery
 # ---------------------------------------------------------------------------
 
+try:
+    from .test_tier1_stealth_f1_f7 import collect_tests as _collect_stealth_f1_f7
+    from .test_tier1_stealth_f8_f14 import collect_tests as _collect_stealth_f8_f14
+except ImportError:  # pragma: no cover
+    from test_tier1_stealth_f1_f7 import collect_tests as _collect_stealth_f1_f7
+    from test_tier1_stealth_f8_f14 import collect_tests as _collect_stealth_f8_f14
+
+
 def collect_tests(ctx: TestContext) -> List[E2ETestCase]:
-    del ctx
-    specs: List[Tuple[str, object]] = [
-        ("R1", t1_r1_01_valid_prelude_corrupt_hello_silent_rst),
-        ("R1", t1_r1_02_valid_prelude_tls_alert_swallowed),
-        ("R1", t1_r1_03_corrupt_hello_does_not_burn_counter),
-        ("R1", t1_r1_04_valid_hello_commits_counter_blocks_replay),
-        ("R1", t1_r1_05_oversized_clienthello_over_64kib_rejected),
-        ("R1", t1_r1_06_bad_hello_increments_rate_limiter_to_ban),
-        ("R2", t1_r2_01_global_pre_admission_limit_enforced),
-        ("R2", t1_r2_02_per_source_ipv4_limit_enforced),
-        ("R2", t1_r2_03_per_source_ipv6_slash64_limit_enforced),
-        ("R2", t1_r2_04_other_source_succeeds_when_one_source_saturated),
-        ("R2", t1_r2_05_pre_auth_slots_released_after_auth_and_close),
-        ("R2", t1_r2_06_pre_admission_active_on_unmasked_tcp_too),
-        ("R3", t1_r3_01_masked_quic_full_socks5_relay),
-        ("R3", t1_r3_02_masked_quic_large_payload_mtu_1440),
-        ("R3", t1_r3_03_masked_quic_invalid_udp_batch_no_starvation),
-        ("R3", t1_r3_04_masked_quic_rate_limit_emits_zero_packets),
-        ("R3", t1_r3_05_masked_quic_permit_exhaustion_emits_zero_packets),
-        ("R3", t1_r3_06_masked_quic_wrong_key_id_fails_silently),
-        ("R4", t1_r4_01_single_shared_deadline_across_phases),
-        ("R4", t1_r4_02_pre_auth_tls_failure_closes_with_rst),
-        ("R4", t1_r4_03_post_auth_normal_close_uses_fin),
-        ("R4", t1_r4_04_linger_preserved_across_alpn_mismatch),
-        ("R4", t1_r4_05_prelude_timeout_closes_with_rst),
-        ("R4", t1_r4_06_auth_timeout_after_fast_tls_closes_with_rst),
-        ("R5", t1_r5_01_client_76b_coalesced_first_segment),
-        ("R5", t1_r5_02_client_coalescing_all_prelude_policies),
-        ("R5", t1_r5_03_masked_stream_large_payload_over_64kib),
-        ("R5", t1_r5_04_replay_registry_eviction_at_min_capacity),
-        ("R5", t1_r5_05_replay_window_out_of_order_and_duplicate),
-        ("R5", t1_r5_06_multi_credential_hoisted_verify),
-        ("R6", t1_r6_01_empty_masking_table_allows_unmasked_tcp),
-        ("R6", t1_r6_02_tcp_disabled_quic_enabled_split_mode),
-        ("R6", t1_r6_03_zero_handshake_timeout_with_masking_fallback),
-        ("R6", t1_r6_04_helm_config_check_passes),
-        ("R6", t1_r6_05_global_governor_enhanced_mode_pins_dwell),
-        ("R6", t1_r6_06_replay_metric_separated_from_auth_metric),
-    ]
-    return [
-        E2ETestCase(
-            name=fn.__name__,
-            tier=1,
-            fn=fn,
-            requirement=req,
-            description=(fn.__doc__ or "").splitlines()[0],
-        )
-        for req, fn in specs
-    ]
+    cases: List[E2ETestCase] = []
+    cases.extend(_collect_stealth_f1_f7(ctx))
+    cases.extend(_collect_stealth_f8_f14(ctx))
+
+    if getattr(ctx, "include_legacy_mask", False):
+        legacy_specs: List[Tuple[str, object]] = [
+            ("R6", t1_r6_04_helm_config_check_passes),
+            ("R1", t1_r1_01_valid_prelude_corrupt_hello_silent_rst),
+            ("R1", t1_r1_02_valid_prelude_tls_alert_swallowed),
+            ("R1", t1_r1_03_corrupt_hello_does_not_burn_counter),
+            ("R1", t1_r1_04_valid_hello_commits_counter_blocks_replay),
+            ("R1", t1_r1_05_oversized_clienthello_over_64kib_rejected),
+            ("R1", t1_r1_06_bad_hello_increments_rate_limiter_to_ban),
+            ("R2", t1_r2_01_global_pre_admission_limit_enforced),
+            ("R2", t1_r2_02_per_source_ipv4_limit_enforced),
+            ("R2", t1_r2_03_per_source_ipv6_slash64_limit_enforced),
+            ("R2", t1_r2_04_other_source_succeeds_when_one_source_saturated),
+            ("R2", t1_r2_05_pre_auth_slots_released_after_auth_and_close),
+            ("R2", t1_r2_06_pre_admission_active_on_unmasked_tcp_too),
+            ("R3", t1_r3_01_masked_quic_full_socks5_relay),
+            ("R3", t1_r3_02_masked_quic_large_payload_mtu_1440),
+            ("R3", t1_r3_03_masked_quic_invalid_udp_batch_no_starvation),
+            ("R3", t1_r3_04_masked_quic_rate_limit_emits_zero_packets),
+            ("R3", t1_r3_05_masked_quic_permit_exhaustion_emits_zero_packets),
+            ("R3", t1_r3_06_masked_quic_wrong_key_id_fails_silently),
+            ("R4", t1_r4_01_single_shared_deadline_across_phases),
+            ("R4", t1_r4_02_pre_auth_tls_failure_closes_with_rst),
+            ("R4", t1_r4_03_post_auth_normal_close_uses_fin),
+            ("R4", t1_r4_04_linger_preserved_across_alpn_mismatch),
+            ("R4", t1_r4_05_prelude_timeout_closes_with_rst),
+            ("R4", t1_r4_06_auth_timeout_after_fast_tls_closes_with_rst),
+            ("R5", t1_r5_01_client_76b_coalesced_first_segment),
+            ("R5", t1_r5_02_client_coalescing_all_prelude_policies),
+            ("R5", t1_r5_03_masked_stream_large_payload_over_64kib),
+            ("R5", t1_r5_04_replay_registry_eviction_at_min_capacity),
+            ("R5", t1_r5_05_replay_window_out_of_order_and_duplicate),
+            ("R5", t1_r5_06_multi_credential_hoisted_verify),
+            ("R6", t1_r6_01_empty_masking_table_allows_unmasked_tcp),
+            ("R6", t1_r6_02_tcp_disabled_quic_enabled_split_mode),
+            ("R6", t1_r6_03_zero_handshake_timeout_with_masking_fallback),
+            ("R6", t1_r6_05_global_governor_enhanced_mode_pins_dwell),
+            ("R6", t1_r6_06_replay_metric_separated_from_auth_metric),
+        ]
+        for req, fn in legacy_specs:
+            cases.append(
+                E2ETestCase(
+                    name=fn.__name__,
+                    tier=1,
+                    fn=fn,
+                    requirement=req,
+                    description=(fn.__doc__ or "").splitlines()[0],
+                )
+            )
+    return cases

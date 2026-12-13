@@ -467,7 +467,7 @@ impl MaskingState {
         if rejection.limiter.record_failure(rejection.peer.ip()) {
             tracing::warn!(
                 event = "server.auth_rate_limit.banned_after_failure",
-                peer = %rejection.peer,
+                peer = %crate::format_peer_for_log(rejection.peer, true),
                 "IP temporarily banned after repeated masking rejections"
             );
         }

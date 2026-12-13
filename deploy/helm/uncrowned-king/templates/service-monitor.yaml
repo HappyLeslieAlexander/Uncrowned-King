@@ -1,8 +1,38 @@
-{{- if .Values.serviceMonitor.enabled }}
+{{- include "uncrowned-king.validate_chart_toggles" . }}
+{{- $reservedSmLabels := list "helm.sh/chart" "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/version" "app.kubernetes.io/managed-by" "app.kubernetes.io/component" }}
+{{- if and (kindIs "map" .Values.serviceMonitor) (kindIs "map" .Values.serviceMonitor.labels) }}
+{{- range $lk, $_ := .Values.serviceMonitor.labels }}
+{{- if has $lk $reservedSmLabels }}
+{{- fail (printf "Configuration error: serviceMonitor.labels must not override chart-managed label %q (reserved: %s)" $lk (join ", " $reservedSmLabels)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $smInterval := "15s" }}
+{{- if and (kindIs "map" .Values.serviceMonitor) (hasKey .Values.serviceMonitor "interval") (not (kindIs "invalid" .Values.serviceMonitor.interval)) }}
+{{- $smInterval = .Values.serviceMonitor.interval }}
+{{- end }}
+{{- $smServerEnabled := and (kindIs "map" .Values.server) .Values.server.enabled (kindIs "map" .Values.serviceMonitor) .Values.serviceMonitor.enabled }}
+{{- $smClientEnabled := and (kindIs "map" .Values.client) .Values.client.enabled (kindIs "map" .Values.serviceMonitor) (kindIs "map" .Values.serviceMonitor.client) .Values.serviceMonitor.client.enabled }}
+{{- if or $smServerEnabled $smClientEnabled }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" $smInterval "where" "serviceMonitor.interval") }}
+{{- end }}
+{{- if $smServerEnabled }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.config.observability_listen "where" "server.config.observability_listen") }}
+{{- if empty (trim (toString (.Values.server.config.observability_listen | default ""))) }}
+{{- fail "Configuration error: serviceMonitor.enabled requires a non-empty server.config.observability_listen" }}
+{{- end }}
+{{- end }}
+{{- if $smClientEnabled }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.client.config.observability_listen "where" "client.config.observability_listen") }}
+{{- if empty (trim (toString (.Values.client.config.observability_listen | default ""))) }}
+{{- fail "Configuration error: serviceMonitor.client.enabled requires a non-empty client.config.observability_listen" }}
+{{- end }}
+{{- end }}
+{{- if $smServerEnabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "uncrowned-king.server.fullname" . }}
+  name: {{ include "uncrowned-king.server.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
     {{- with .Values.serviceMonitor.labels }}
@@ -15,14 +45,16 @@ spec:
   endpoints:
     - port: metrics
       path: /metrics
-      interval: {{ .Values.serviceMonitor.interval | default "15s" }}
+      interval: {{ $smInterval | quote }}
 {{- end }}
-{{- if and .Values.client.enabled .Values.serviceMonitor.client.enabled .Values.client.service.enabled }}
+{{- if $smClientEnabled }}
+{{- if $smServerEnabled }}
 ---
+{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "uncrowned-king.client.fullname" . }}
+  name: {{ include "uncrowned-king.client.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
     app.kubernetes.io/component: client
@@ -32,9 +64,9 @@ metadata:
 spec:
   selector:
     matchLabels:
-      {{- include "uncrowned-king.client.selectorLabels" . | nindent 4 }}
+      {{- include "uncrowned-king.client.selectorLabels" . | nindent 6 }}
   endpoints:
     - port: metrics
       path: /metrics
-      interval: {{ .Values.serviceMonitor.interval | default "15s" }}
+      interval: {{ $smInterval | quote }}
 {{- end }}

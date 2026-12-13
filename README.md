@@ -32,11 +32,14 @@ The repository ships the 1.0 TLS/TCP and QUIC carriers (SOCKS5 client, multiplex
 - nonce-matched PING/PONG keepalive for active relay flows
 - negotiated UDP flow limits and idle UDP flow cleanup on both client and server
 - SETTINGS-advertised UDP stream fallback capability for the TLS/TCP carrier
-- opt-in transport masking (new `uk-mask` crate): authenticated preludes gate
-  the TLS handshake and per-credential ChaCha20 keystreams mask the TLS stream
-  and QUIC datagrams, so unauthenticated observers cannot identify the
-  protocol or elicit any response; disabled by default
-  (`docs/masking-spec.md`)
+- opt-in stealth TLS 1.3 carrier (`uk-stealth` crate + UK v3, disabled by default):
+  browser-fingerprinted `ClientHello`s (Chrome 155 / Firefox 148 with GREASE and
+  `X25519MLKEM768`), hidden X25519 `ClientHello` auth with full-`ClientHello`
+  AAD, RFC 8446 §5.4 Server Flight alignment, transparent `fallback_dest`
+  relay, `own_cert` (fail-closed SPKI separation + mandatory client leaf pins) /
+  `pinned_self_signed` / `reality` modes, and `--require-stealth` downgrade
+  guard ([`docs/stealth-spec.md`](docs/stealth-spec.md); legacy `uk-mask` is
+  archived under `archive/legacy-mask/`)
 
 The first runnable proxy targets are:
 
@@ -186,12 +189,12 @@ connections, carrier connection attempts and failures, active and draining
 sessions, TCP/UDP flow opens, and successfully relayed payload bytes in both
 directions. Endpoint attempts use fixed `success`/`failure` outcomes, while
 failures are classified with bounded `tcp`, `tls`, `auth`, `settings`,
-`timeout`, `protocol`, and `other` phase labels without exposing endpoint
-addresses. Client readiness drops before SOCKS shutdown and the management
-listener remains available while active connections drain. This endpoint is
-also unauthenticated and should be bound only to loopback or a protected
-management network; it uses the same request size, timeout, and concurrency
-limits as the server endpoint.
+`timeout`, `protocol`, `fallback_detected`, and `other` phase labels without
+exposing endpoint addresses. Client readiness drops before SOCKS shutdown and
+the management listener remains available while active connections drain. This
+endpoint is also unauthenticated and should be bound only to loopback or a
+protected management network; it uses the same request size, timeout, and
+concurrency limits as the server endpoint.
 
 Client configs may also set `handshake_timeout_seconds = 10` to bound each
 server endpoint attempt, including TCP connect, TLS handshake, authentication
@@ -232,10 +235,13 @@ Example configs live under `examples/`; see `examples/README.md` for local
 certificate generation. Relative file paths inside config files are resolved
 from the config file's directory. Client and server TOML files contain shared
 secrets, and the server private key is sensitive; on Unix-like systems they
-must not be accessible by group or other users. For local examples:
+must not be accessible by group or other users, and policy/CA certificate files
+must not be group- or world-writable (important on Linux hosts with `umask 0002`).
+For local examples:
 
 ```sh
-chmod 600 examples/server-key.pem examples/server.toml examples/client.toml
+chmod 600 examples/server-key.pem examples/server.toml examples/client.toml examples/policy.toml
+chmod 644 examples/server-cert.pem
 ```
 
 Validate configs without opening listeners or outbound sessions:
@@ -244,6 +250,8 @@ Validate configs without opening listeners or outbound sessions:
 uk-server --config examples/server.toml config-check
 uk-client --config examples/client.toml config-check
 ```
+
+> **Note (privileged port `443`):** The example configs bind `127.0.0.1:443` by default. For non-root local testing, change `listen` in `examples/server.toml` and `server_addr` in `examples/client.toml` to an unprivileged port (such as `127.0.0.1:8443`), or grant `CAP_NET_BIND_SERVICE` as documented in [`deploy/systemd/uncrowned-king-server.service`](deploy/systemd/uncrowned-king-server.service).
 
 Start the local TLS/TCP server and SOCKS5 client in separate terminals:
 
@@ -278,9 +286,8 @@ and UDP flows immediately use a carrier from the new generation. A draining old
 carrier closes automatically after its final flow ends. If a reload races an
 in-flight handshake, that handshake cannot publish a stale session or cache a
 stale connection failure after the reload. `socks_handshake_timeout_seconds`,
-`shutdown_timeout_seconds`, `max_socks_connections`, and
-`observability_listen` still require a client restart because the listeners own
-those resources.
+`shutdown_timeout_seconds`, `max_socks_connections`, `observability_listen`, and
+`keep_health_session` still require a client restart.
 
 Both binaries accept global `--log-format text|json` output selection and use
 `RUST_LOG` for filtering. JSON mode preserves structured event fields for log
@@ -301,7 +308,7 @@ for example `[::1]:9443`; port `0` is rejected by config validation.
 docs/
   whitepaper.md               Original protocol whitepaper
   spec-v1.0.md                Frozen 1.0 wire specification
-  masking-spec.md             Optional transport masking extension spec
+  stealth-spec.md             Stealth TLS 1.3 & UK v3 transport specification
   test-vectors.md             Fixed examples for protocol tests
   threat-model.md             Threats defended, and non-goals
   architecture.md             System architecture and crate layering
@@ -310,15 +317,15 @@ docs/
   tuning.md                   Capacity sizing and tuning
   performance.md              Benchmark methodology and results
   launch-gate.md              Go-live gate and rollback playbook
-  transport-masking-plan.md   Masking design plan (Phases 0-3 complete)
-  audits/                     Historical audit and remediation archives
 crates/
   uk-proto/          Frame, varint, target, settings, and errors
   uk-auth/           Challenge-response authentication
-  uk-mask/           Optional transport masking (prelude, keystream, replay)
+  uk-stealth/        Pure-Rust stealth TLS 1.3 carrier (own_cert, pinned_self_signed, reality)
   uk-policy/         Server-side policy decisions
   uk-server/         Server binary entry point
   uk-client/         Client binary entry point
+archive/
+  legacy-mask/       Archived v2.x uk-mask crate and specs (excluded from workspace)
 ```
 
 ## Development
@@ -349,7 +356,7 @@ cargo test -p uk-client --test tcp_relay_e2e --release -- \
 
 # soak / chaos: persistent flows + denied-flow injection (set UK_SOAK_SECONDS)
 UK_SOAK_SECONDS=86400 cargo test -p uk-client --test tcp_relay_e2e --release -- \
-    --ignored --nocapture soak_sustained_relay_and_chaos
+    --nocapture soak_sustained_relay_and_chaos
 ```
 
 ## Security
@@ -377,25 +384,38 @@ images for the server and client:
 docker build --target server -t uncrowned-king-server .
 docker build --target client -t uncrowned-king-client .
 
-# server (mount the whole config directory: TOML + cert + key + policy)
+# server (mount only the files the server needs: TOML + policy + cert + key)
 # Run as the host file owner so the 0600 files are readable inside the
 # container; the image itself runs as UID 65532.
 docker run --rm \
   --user "$(id -u):$(id -g)" \
-  -v "$PWD/examples/docker:/etc/uncrowned-king:ro" \
+  -v "$PWD/examples/docker/server.toml:/etc/uncrowned-king/server.toml:ro" \
+  -v "$PWD/examples/docker/policy.toml:/etc/uncrowned-king/policy.toml:ro" \
+  -v "$PWD/examples/docker/server-cert.pem:/etc/uncrowned-king/server-cert.pem:ro" \
+  -v "$PWD/examples/docker/server-key.pem:/etc/uncrowned-king/server-key.pem:ro" \
   -p 9443:9443/tcp -p 9443:9443/udp uncrowned-king-server
 
-# client SOCKS5 inside the container (the image CMD binds 0.0.0.0:1080 and
-# passes --allow-non-loopback; 0.0.0.0 is the container's own namespace)
+# client SOCKS5 inside the container (mount ONLY client.toml and server-cert.pem
+# so server-key.pem and server.toml are never exposed to the client container;
+# the image CMD defaults to 127.0.0.1:1080 for safety — override it with
+# --listen 0.0.0.0:1080 --allow-non-loopback so host traffic published via
+# -p 127.0.0.1:1080:1080 can reach the container; 0.0.0.0 is scoped to the
+# container's own network namespace)
 docker run --rm \
   --user "$(id -u):$(id -g)" \
-  -v "$PWD/examples/docker:/etc/uncrowned-king:ro" \
-  -p 127.0.0.1:1080:1080 uncrowned-king-client
+  -v "$PWD/examples/docker/client.toml:/etc/uncrowned-king/client.toml:ro" \
+  -v "$PWD/examples/docker/server-cert.pem:/etc/uncrowned-king/server-cert.pem:ro" \
+  -p 127.0.0.1:1080:1080 uncrowned-king-client \
+  --config /etc/uncrowned-king/client.toml socks5 \
+  --listen 0.0.0.0:1080 --allow-non-loopback
 ```
 
 See `examples/docker/README.md` for certificate generation and Compose. Mount
-the **entire** directory, not just the TOML: the config references the
-certificate, private key, policy and CA. On Linux a bind mount preserves the
+only the files each role needs — not the whole directory into the client: the
+server requires `server.toml`, `policy.toml`, `server-cert.pem`, and
+`server-key.pem`, while the client requires only `client.toml` and
+`server-cert.pem` (never expose `server-key.pem` or `server.toml` inside the
+client container). On Linux a bind mount preserves the
 host UID, so `--user` (or `chown 65532:65532`) is required for the 0600 files;
 do not chmod them to 0644, because the process will refuse to start. The mounted
 `client.toml`/`server.toml` (and the server private key) must be mode `0600`.

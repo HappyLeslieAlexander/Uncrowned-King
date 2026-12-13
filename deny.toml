@@ -16,12 +16,19 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "GPL-3.0-only",
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 
+# libfuzzer-sys bundles LLVM's NCSA-licensed libFuzzer in the test workspace.
+[[licenses.exceptions]]
+crate = "libfuzzer-sys@=0.4.13"
+allow = ["NCSA"]
+
 [bans]
 multiple-versions = "warn"
-wildcards = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]
@@ -29,4 +36,3 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
-

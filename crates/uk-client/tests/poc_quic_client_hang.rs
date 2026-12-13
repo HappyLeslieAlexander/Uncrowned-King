@@ -111,7 +111,6 @@ async fn test_poc_finding_16_client_quic_accept_bi_unbounded_hang() {
         &local_addr.to_string(),
         "localhost",
         Some(Duration::from_millis(150)),
-        None,
     )
     .await;
     let elapsed = start.elapsed();
@@ -195,7 +194,6 @@ async fn test_challenge_quic_client_concurrent_stalling_servers_and_socket_leak_
                 &addr_str,
                 "localhost",
                 Some(Duration::from_millis(100)),
-                None,
             )
             .await;
             let elapsed = start.elapsed();

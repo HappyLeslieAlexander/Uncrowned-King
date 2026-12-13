@@ -1,17 +1,137 @@
-{{- if .Values.server.enabled }}
-{{- if not .Values.server.existingTlsSecret }}
+{{- include "uncrowned-king.validate_chart_toggles" . }}
+{{- $serverEnabled := and (kindIs "map" .Values.server) .Values.server.enabled }}
+{{- if $serverEnabled }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.server.existingSecret "where" "server.existingSecret") }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.server.existingTlsSecret "where" "server.existingTlsSecret") }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.server.existingStealthKeySecret "where" "server.existingStealthKeySecret") }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.server.existingFallbackCaSecret "where" "server.existingFallbackCaSecret") }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.config.quic_listen "where" "server.config.quic_listen") }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.config.observability_listen "where" "server.config.observability_listen") }}
+{{- $serverStealthEnabled := and (kindIs "map" .Values.server.config) (kindIs "map" .Values.server.config.stealth) (not (empty .Values.server.config.stealth)) }}
+{{- if $serverStealthEnabled }}
+{{- $rawStealthMode := "" }}
+{{- if and (hasKey .Values.server.config.stealth "mode") (not (kindIs "invalid" .Values.server.config.stealth.mode)) }}
+{{- $rawStealthMode = .Values.server.config.stealth.mode }}
+{{- end }}
+{{- if or (not (kindIs "string" $rawStealthMode)) (not (has $rawStealthMode (list "own_cert" "pinned_self_signed" "reality"))) }}
+{{- fail (printf "server.config.stealth.mode %q must be one of own_cert, pinned_self_signed, reality" (toString $rawStealthMode)) }}
+{{- end }}
+{{- end }}
+{{- $isReality := and $serverStealthEnabled (hasKey .Values.server.config.stealth "mode") (kindIs "string" .Values.server.config.stealth.mode) (eq .Values.server.config.stealth.mode "reality") }}
+{{- $isOwnCert := and $serverStealthEnabled (hasKey .Values.server.config.stealth "mode") (kindIs "string" .Values.server.config.stealth.mode) (eq .Values.server.config.stealth.mode "own_cert") }}
+{{- $mountTlsSecret := and (not (empty .Values.server.existingTlsSecret)) (not $isReality) }}
+{{- $mountStealthKeySecret := and (not (empty .Values.server.existingStealthKeySecret)) $serverStealthEnabled }}
+{{- $mountFallbackCaSecret := and (not (empty .Values.server.existingFallbackCaSecret)) $isOwnCert }}
+{{- if and (not .Values.server.existingTlsSecret) (not $isReality) }}
 {{- fail "Security error: server.existingTlsSecret must be set to a Kubernetes Secret containing tls.crt and tls.key" }}
+{{- end }}
+{{- if and .Values.server.requireStealth (not $serverStealthEnabled) }}
+{{- fail "Security error: server.requireStealth is true, but server.config.stealth is not configured" }}
+{{- end }}
+{{- $logFormat := "json" }}
+{{- if and (kindIs "map" .Values.server.config) (hasKey .Values.server.config "log_format") (not (kindIs "invalid" .Values.server.config.log_format)) }}
+{{- $logFormat = .Values.server.config.log_format }}
+{{- end }}
+{{- if or (not (kindIs "string" $logFormat)) (not (has $logFormat (list "text" "json"))) }}
+{{- fail "server.config.log_format must be one of \"text\" or \"json\"" }}
+{{- end }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.image.tag "where" "server.image.tag") }}
+{{- $serverImageTag := .Values.server.image.tag | default .Chart.AppVersion }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" .Values.server.image.repository "where" "server.image.repository") }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" $serverImageTag "where" "server.image.tag") }}
+{{- include "uncrowned-king.validate_enum" (dict "value" .Values.server.image.pullPolicy "allowed" (list "Always" "IfNotPresent" "Never") "where" "server.image.pullPolicy") }}
+{{- $serverReplicas := 2 }}
+{{- if and (hasKey .Values.server "replicaCount") (not (kindIs "invalid" .Values.server.replicaCount)) }}
+{{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.server.replicaCount "where" "server.replicaCount") }}
+{{- $serverReplicas = int64 .Values.server.replicaCount }}
+{{- end }}
+{{- $serverShutdownSecs := 30 }}
+{{- if and (kindIs "map" .Values.server.config) (kindIs "map" .Values.server.config.limits) (hasKey .Values.server.config.limits "shutdown_timeout_seconds") (not (kindIs "invalid" .Values.server.config.limits.shutdown_timeout_seconds)) }}
+{{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.server.config.limits.shutdown_timeout_seconds "where" "server.config.limits.shutdown_timeout_seconds") }}
+{{- $serverShutdownSecs = int64 .Values.server.config.limits.shutdown_timeout_seconds }}
+{{- if eq $serverShutdownSecs 0 }}
+{{- fail "Configuration error: server.config.limits.shutdown_timeout_seconds must be >= 1 in Kubernetes deployments (0 requests unbounded drain, which Kubernetes terminationGracePeriodSeconds cannot honor)" }}
+{{- end }}
+{{- end }}
+{{- $tlsTargetPort := 8443 }}
+{{- if and (kindIs "map" .Values.server.service) (kindIs "map" .Values.server.service.ports) (kindIs "map" .Values.server.service.ports.tls) (hasKey .Values.server.service.ports.tls "targetPort") (not (kindIs "invalid" .Values.server.service.ports.tls.targetPort)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.tls.targetPort "where" "server.service.ports.tls.targetPort") }}
+{{- $tlsTargetPort = int64 .Values.server.service.ports.tls.targetPort }}
+{{- end }}
+{{- $serverQuicEnabled := and (not $serverStealthEnabled) (not (empty (trim (toString (.Values.server.config.quic_listen | default ""))))) }}
+{{- $quicTargetPort := 8443 }}
+{{- if and $serverQuicEnabled (kindIs "map" .Values.server.service) (kindIs "map" .Values.server.service.ports) (kindIs "map" .Values.server.service.ports.quic) (hasKey .Values.server.service.ports.quic "targetPort") (not (kindIs "invalid" .Values.server.service.ports.quic.targetPort)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.quic.targetPort "where" "server.service.ports.quic.targetPort") }}
+{{- $quicTargetPort = int64 .Values.server.service.ports.quic.targetPort }}
+{{- end }}
+{{- $obsEnabled := not (empty (trim (toString (.Values.server.config.observability_listen | default "")))) }}
+{{- $metricsTargetPort := 9090 }}
+{{- if and $obsEnabled (kindIs "map" .Values.server.metricsService) (hasKey .Values.server.metricsService "targetPort") (not (kindIs "invalid" .Values.server.metricsService.targetPort)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.metricsService.targetPort "where" "server.metricsService.targetPort") }}
+{{- $metricsTargetPort = int64 .Values.server.metricsService.targetPort }}
+{{- end }}
+{{- $reservedVolumes := list "config-source" "credentials-source" "runtime-config" "tls-source" "stealth-key-source" "fallback-ca-source" }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" .Values.server.config.listen "where" "server.config.listen") }}
+{{- include "uncrowned-king.validate_listen_port" (dict "addr" .Values.server.config.listen "port" $tlsTargetPort "message" "server.config.listen must use server.service.ports.tls.targetPort") }}
+{{- if $serverQuicEnabled }}
+{{- include "uncrowned-king.validate_listen_port" (dict "addr" .Values.server.config.quic_listen "port" $quicTargetPort "message" "server.config.quic_listen must use server.service.ports.quic.targetPort") }}
+{{- end }}
+{{- if $obsEnabled }}
+{{- include "uncrowned-king.validate_observability_host" (dict "addr" .Values.server.config.observability_listen "where" "server.config.observability_listen") }}
+{{- include "uncrowned-king.validate_listen_port" (dict "addr" .Values.server.config.observability_listen "port" $metricsTargetPort "message" "server.config.observability_listen must use server.metricsService.targetPort") }}
+{{- end }}
+{{- if and $obsEnabled (eq (int64 $tlsTargetPort) (int64 $metricsTargetPort)) }}
+{{- fail "server carrier and observability target ports must differ" }}
+{{- end }}
+{{- if and (hasKey .Values.server "extraVolumes") (not (kindIs "invalid" .Values.server.extraVolumes)) }}
+{{- if not (kindIs "slice" .Values.server.extraVolumes) }}
+{{- fail "server.extraVolumes must be a list of Kubernetes Volume objects" }}
+{{- end }}
+{{- range $idx, $vol := .Values.server.extraVolumes }}
+{{- if not (kindIs "map" $vol) }}
+{{- fail (printf "server.extraVolumes[%d] must be a mapping" $idx) }}
+{{- end }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" ($vol.name | default "") "where" (printf "server.extraVolumes[%d].name" $idx)) }}
+{{- if has $vol.name $reservedVolumes }}
+{{- fail (printf "server.extraVolumes[%d].name %q collides with a reserved volume name" $idx $vol.name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (hasKey .Values.server "extraVolumeMounts") (not (kindIs "invalid" .Values.server.extraVolumeMounts)) }}
+{{- if not (kindIs "slice" .Values.server.extraVolumeMounts) }}
+{{- fail "server.extraVolumeMounts must be a list of Kubernetes VolumeMount objects" }}
+{{- end }}
+{{- range $idx, $mnt := .Values.server.extraVolumeMounts }}
+{{- if not (kindIs "map" $mnt) }}
+{{- fail (printf "server.extraVolumeMounts[%d] must be a mapping" $idx) }}
+{{- end }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" ($mnt.name | default "") "where" (printf "server.extraVolumeMounts[%d].name" $idx)) }}
+{{- if has $mnt.name $reservedVolumes }}
+{{- fail (printf "server.extraVolumeMounts[%d].name %q cannot mount a reserved volume" $idx $mnt.name) }}
+{{- end }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" ($mnt.mountPath | default "") "where" (printf "server.extraVolumeMounts[%d].mountPath" $idx)) }}
+{{- if not (hasPrefix "/" $mnt.mountPath) }}
+{{- fail (printf "server.extraVolumeMounts[%d].mountPath %q must be an absolute path starting with '/'" $idx $mnt.mountPath) }}
+{{- end }}
+{{- if mustRegexMatch "(^|/)\\.\\.(/|$)" $mnt.mountPath }}
+{{- fail (printf "server.extraVolumeMounts[%d].mountPath %q must not contain '..' path segments" $idx $mnt.mountPath) }}
+{{- end }}
+{{- $cleanPath := clean $mnt.mountPath }}
+{{- if or (eq $cleanPath "/") (eq $cleanPath "/etc") (eq $cleanPath "/etc/uncrowned-king") (hasPrefix "/etc/uncrowned-king/" $cleanPath) (eq $cleanPath "/staging") (hasPrefix "/staging/" $cleanPath) }}
+{{- fail (printf "server.extraVolumeMounts[%d].mountPath %q cannot shadow reserved /etc/uncrowned-king or /staging paths" $idx $mnt.mountPath) }}
+{{- end }}
+{{- end }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "uncrowned-king.server.fullname" . }}
+  name: {{ include "uncrowned-king.server.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
     app.kubernetes.io/component: server
 spec:
-  {{- if not .Values.server.autoscaling.enabled }}
-  replicas: {{ .Values.server.replicaCount }}
+  {{- if not (and (kindIs "map" .Values.server.autoscaling) .Values.server.autoscaling.enabled) }}
+  replicas: {{ $serverReplicas }}
   {{- end }}
   strategy:
     type: RollingUpdate
@@ -33,17 +153,25 @@ spec:
         # pod. A Secret edited outside Helm still needs an explicit rollout.
         checksum/existing-secret: {{ (lookup "v1" "Secret" .Release.Namespace .Values.server.existingSecret).data | toYaml | sha256sum }}
         {{- end }}
-        {{- if .Values.server.existingTlsSecret }}
+        {{- if $mountTlsSecret }}
         checksum/tls-secret: {{ (lookup "v1" "Secret" .Release.Namespace .Values.server.existingTlsSecret).data | toYaml | sha256sum }}
+        {{- end }}
+        {{- if $mountStealthKeySecret }}
+        checksum/stealth-key-secret: {{ (lookup "v1" "Secret" .Release.Namespace .Values.server.existingStealthKeySecret).data | toYaml | sha256sum }}
+        {{- end }}
+        {{- if $mountFallbackCaSecret }}
+        checksum/fallback-ca-secret: {{ (lookup "v1" "Secret" .Release.Namespace .Values.server.existingFallbackCaSecret).data | toYaml | sha256sum }}
         {{- end }}
       labels:
         {{- include "uncrowned-king.server.selectorLabels" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ add (default 30 (dig "limits" "shutdown_timeout_seconds" 30 .Values.server.config)) 10 }}
+      terminationGracePeriodSeconds: {{ add $serverShutdownSecs 10 }}
+      {{- if kindIs "map" .Values.global }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- end }}
       securityContext:
         runAsNonRoot: true
@@ -59,16 +187,32 @@ spec:
           args:
             - |
               set -eu
+              umask 077
               mkdir -p /etc/uncrowned-king/policy
-              cat /staging/config/server.toml /staging/credentials/credentials.toml > /etc/uncrowned-king/server.toml
-              cp /staging/config/policy.toml /etc/uncrowned-king/policy/policy.toml
               case "${POD_IP}" in *:*) POD_HOST="[${POD_IP}]" ;; *) POD_HOST="${POD_IP}" ;; esac
-              sed -i "s/__POD_IP__/${POD_HOST}/g" /etc/uncrowned-king/server.toml
-              {{- if .Values.server.existingTlsSecret }}
+              sed "s|^observability_listen = \"__POD_IP__:|observability_listen = \"${POD_HOST}:|" /staging/config/server.toml > /etc/uncrowned-king/server.toml
+              printf '\n' >> /etc/uncrowned-king/server.toml
+              cat /staging/credentials/credentials.toml >> /etc/uncrowned-king/server.toml
+              cp /staging/config/policy.toml /etc/uncrowned-king/policy/policy.toml
+              {{- if $mountTlsSecret }}
               if [ -d /staging/tls ]; then
                 mkdir -p /etc/uncrowned-king/tls
                 cp /staging/tls/* /etc/uncrowned-king/tls/
                 chmod 0600 /etc/uncrowned-king/tls/*
+              fi
+              {{- end }}
+              {{- if $mountStealthKeySecret }}
+              if [ -d /staging/stealth ]; then
+                mkdir -p /etc/uncrowned-king/stealth
+                cp /staging/stealth/* /etc/uncrowned-king/stealth/
+                chmod 0600 /etc/uncrowned-king/stealth/*
+              fi
+              {{- end }}
+              {{- if $mountFallbackCaSecret }}
+              if [ -d /staging/fallback-ca ]; then
+                mkdir -p /etc/uncrowned-king/fallback-ca
+                cp /staging/fallback-ca/* /etc/uncrowned-king/fallback-ca/
+                chmod 0600 /etc/uncrowned-king/fallback-ca/*
               fi
               {{- end }}
               chmod 0600 /etc/uncrowned-king/server.toml /etc/uncrowned-king/policy/policy.toml
@@ -99,24 +243,37 @@ spec:
             - name: credentials-source
               mountPath: /staging/credentials
               readOnly: true
-            {{- if .Values.server.existingTlsSecret }}
+            {{- if $mountTlsSecret }}
             - name: tls-source
               mountPath: /staging/tls
+              readOnly: true
+            {{- end }}
+            {{- if $mountStealthKeySecret }}
+            - name: stealth-key-source
+              mountPath: /staging/stealth
+              readOnly: true
+            {{- end }}
+            {{- if $mountFallbackCaSecret }}
+            - name: fallback-ca-source
+              mountPath: /staging/fallback-ca
               readOnly: true
             {{- end }}
             - name: runtime-config
               mountPath: /etc/uncrowned-king
       containers:
         - name: server
-          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          image: {{ printf "%s:%s" .Values.server.image.repository $serverImageTag | quote }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy | quote }}
           command:
             - "uk-server"
             - "serve"
             - "--config"
             - "/etc/uncrowned-king/server.toml"
             - "--log-format"
-            - "{{ .Values.server.config.log_format }}"
+            - {{ $logFormat | quote }}
+            {{- if .Values.server.requireStealth }}
+            - "--require-stealth"
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -127,14 +284,19 @@ spec:
               drop: ["ALL"]
           ports:
             - name: tls
-              containerPort: 8443
+              containerPort: {{ $tlsTargetPort }}
               protocol: TCP
+            {{- if $serverQuicEnabled }}
             - name: quic
-              containerPort: 8443
+              containerPort: {{ $quicTargetPort }}
               protocol: UDP
+            {{- end }}
+            {{- if $obsEnabled }}
             - name: metrics
-              containerPort: 9090
+              containerPort: {{ $metricsTargetPort }}
               protocol: TCP
+            {{- end }}
+          {{- if $obsEnabled }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -147,29 +309,48 @@ spec:
               port: metrics
             initialDelaySeconds: 2
             periodSeconds: 5
+          {{- end }}
           resources:
             {{- toYaml .Values.server.resources | nindent 12 }}
           volumeMounts:
             - name: runtime-config
               mountPath: /etc/uncrowned-king
               readOnly: true
+            {{- with .Values.server.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: config-source
           configMap:
-            name: {{ include "uncrowned-king.server.fullname" . }}-config
+            name: {{ printf "%s-config" (include "uncrowned-king.server.fullname" .) | quote }}
         - name: credentials-source
           secret:
-            secretName: {{ .Values.server.existingSecret | default (printf "%s-credentials" (include "uncrowned-king.server.fullname" .)) }}
+            secretName: {{ .Values.server.existingSecret | default (printf "%s-credentials" (include "uncrowned-king.server.fullname" .)) | quote }}
             defaultMode: 0400
         - name: runtime-config
           emptyDir:
             medium: Memory
-            sizeLimit: 1Mi
-        {{- if .Values.server.existingTlsSecret }}
+            sizeLimit: 8Mi
+        {{- if $mountTlsSecret }}
         - name: tls-source
           secret:
-            secretName: {{ .Values.server.existingTlsSecret }}
+            secretName: {{ .Values.server.existingTlsSecret | quote }}
             defaultMode: 0400
+        {{- end }}
+        {{- if $mountStealthKeySecret }}
+        - name: stealth-key-source
+          secret:
+            secretName: {{ .Values.server.existingStealthKeySecret | quote }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if $mountFallbackCaSecret }}
+        - name: fallback-ca-source
+          secret:
+            secretName: {{ .Values.server.existingFallbackCaSecret | quote }}
+            defaultMode: 0400
+        {{- end }}
+        {{- with .Values.server.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- with .Values.server.nodeSelector }}
       nodeSelector:

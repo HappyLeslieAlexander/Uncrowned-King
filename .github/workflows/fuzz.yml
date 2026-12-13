@@ -8,15 +8,27 @@ name: Fuzz smoke
 on:
   pull_request:
     paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
       - 'crates/uk-proto/**'
       - 'crates/uk-auth/**'
+      - 'crates/uk-policy/**'
+      - 'crates/uk-stealth/**'
+      - 'crates/uk-client/**'
       - '.github/workflows/fuzz.yml'
   push:
     branches:
       - main
     paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
       - 'crates/uk-proto/**'
       - 'crates/uk-auth/**'
+      - 'crates/uk-policy/**'
+      - 'crates/uk-stealth/**'
+      - 'crates/uk-client/**'
       - '.github/workflows/fuzz.yml'
   schedule:
     - cron: '41 4 * * *'
@@ -55,7 +67,24 @@ jobs:
         working-directory: crates/uk-proto/fuzz
         run: |
           set -euo pipefail
-          for target in frame_header target_decoder auth_payload tcp_state udp_state; do
+          cargo metadata --locked --format-version 1 >/dev/null
+          for target in \
+            frame_header \
+            target_decoder \
+            auth_payload \
+            tcp_state \
+            udp_state \
+            datagram_decode \
+            settings_decode \
+            error_payload_decode \
+            frame_reader \
+            auth_verify \
+            stealth_client_hello \
+            redact \
+            observability \
+            shaping \
+            udp_datagram \
+            policy_toml; do
             echo "::group::fuzz $target"
             cargo fuzz run "$target" -- -max_total_time=30 -runs=2000000
             echo "::endgroup::"

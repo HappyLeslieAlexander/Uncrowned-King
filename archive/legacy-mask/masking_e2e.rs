@@ -222,6 +222,7 @@ fn masked_server_config_with_quic(
             quic: Some(quic_masking),
             quic_key_id: quic_masking.then(|| KEY_ID.to_owned()),
         }),
+        privacy_log: None,
     }
 }
 
@@ -255,6 +256,9 @@ fn masked_client_config(
             prelude_policy: None,
             quic: None,
         }),
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     }
 }
 

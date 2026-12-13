@@ -113,8 +113,8 @@ fn frame_header_decode_enforces_control_frame_payload_bounds() {
         assert!(res.is_ok(), "{ft:?} with length 2 must succeed");
     }
 
-    // TcpOpen: length 6..=262
-    for len in [0, 1, 5, 263, 264, 1000] {
+    // TcpOpen: length 7..=262 (minimum 1-byte domain: type + len + "a" + port + open_flags = 7)
+    for len in [0, 1, 5, 6, 263, 264, 1000] {
         let mut buf = BytesMut::new();
         buf.put_u8(VERSION);
         buf.put_u8(FrameType::TcpOpen as u8);
@@ -128,7 +128,7 @@ fn frame_header_decode_enforces_control_frame_payload_bounds() {
             "TcpOpen with length {len} must be rejected"
         );
     }
-    for len in [6, 10, 100, 262] {
+    for len in [7, 10, 100, 262] {
         let mut buf = BytesMut::new();
         buf.put_u8(VERSION);
         buf.put_u8(FrameType::TcpOpen as u8);
@@ -140,8 +140,8 @@ fn frame_header_decode_enforces_control_frame_payload_bounds() {
         assert!(res.is_ok(), "TcpOpen with length {len} must succeed");
     }
 
-    // UdpOpen: length 4..=260
-    for len in [0, 1, 3, 261, 262, 500] {
+    // UdpOpen: length 5..=260 (minimum 1-byte domain: type + len + "a" + port = 5)
+    for len in [0, 1, 3, 4, 261, 262, 500] {
         let mut buf = BytesMut::new();
         buf.put_u8(VERSION);
         buf.put_u8(FrameType::UdpOpen as u8);
@@ -155,7 +155,7 @@ fn frame_header_decode_enforces_control_frame_payload_bounds() {
             "UdpOpen with length {len} must be rejected"
         );
     }
-    for len in [4, 8, 50, 260] {
+    for len in [5, 8, 50, 260] {
         let mut buf = BytesMut::new();
         buf.put_u8(VERSION);
         buf.put_u8(FrameType::UdpOpen as u8);

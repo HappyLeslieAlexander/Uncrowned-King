@@ -2,11 +2,12 @@
 members = [
     "crates/uk-auth",
     "crates/uk-client",
-    "crates/uk-mask",
     "crates/uk-policy",
     "crates/uk-proto",
     "crates/uk-server",
+    "crates/uk-stealth",
 ]
+exclude = ["archive/legacy-mask/uk-mask"]
 resolver = "2"
 
 [workspace.package]
@@ -33,16 +34,19 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 
 [workspace.dependencies]
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
+brotli-decompressor = "5"
 bytes = "1"
-chacha20 = "0.10"
 clap = { version = "4", features = ["derive"] }
 criterion = "0.7"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 hmac = "0.12"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11", default-features = false }
 rand = "0.8"
 rustls = "0.23"
 rustls-pki-types = { version = "1.11", features = ["std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "aws-lc-rs"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 socket2 = "0.6"
@@ -57,7 +61,9 @@ tokio-rustls = "0.26"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+webpki-roots = "1"
 zeroize = "1"
+zstd = { version = "0.14.4", default-features = false }
 
 [profile.release]
 codegen-units = 1

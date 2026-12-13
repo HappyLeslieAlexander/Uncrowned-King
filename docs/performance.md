@@ -38,7 +38,7 @@ header and slices the payload without copying.
 
 | §13 recommendation | Status | Notes |
 | --- | --- | --- |
-| Reusable buffers (32–64 KiB) | ◑ | `RELAY_BUFFER_SIZE = 16 KiB` today (a reusable boxed buffer per reader task); UDP uses a 64 KiB datagram buffer. Raising it to 32 KiB is **not** a standalone win — see "§13 buffer bump revisited" below: larger reads enlarge bursts and lower the single-flow shed threshold, so it must be tuned together with the per-flow queue and the pool. |
+| Reusable buffers (32–64 KiB) | ◑ | `RELAY_BUFFER_SIZE = 16364` bytes today (16 KiB minus the 20-byte frame header ceiling so each steady-state frame fits in a single TLS 1.3 record; a reusable boxed buffer per reader task); UDP uses a 64 KiB datagram buffer. Raising it to 32 KiB is **not** a standalone win — see "§13 buffer bump revisited" below: larger reads enlarge bursts and lower the single-flow shed threshold, so it must be tuned together with the per-flow queue and the pool. |
 | Per-direction rate counters | ✅ | `record_relay_bytes` tracks bytes by protocol (TCP/UDP) and direction (client↔target), exported as Prometheus counters. |
 | Batched writes where possible | ✅ | `write_frame` encodes the header into a 20-byte stack buffer and emits header+payload via vectored writes — zero per-frame allocation on the relay data plane (measured duplex pipeline: 2.80 → 5.84 GiB/s, +108%). `write_frames` coalescing remains for control-frame batching; it is intentionally *not* used for bulk data (batching prevents write/read pipelining). |
 | Connection pooling on the client | ✅ | Bounded pool of up to `max_carrier_sessions` (default 4) authenticated carriers (`ClientSessionManager.pool`). New flows go to the least-loaded carrier; a new carrier is opened when the others are at `max_streams` and the pool is not full. |
@@ -64,10 +64,11 @@ On an unloaded Apple-silicon dev machine, a single QUIC flow sustains
 ### Finding: high-throughput single-flow shed (drives §13 pooling)
 
 A single high-throughput flow is *shed* once the consuming task falls behind:
-the per-flow inbound queue is bounded to `FLOW_FRAME_QUEUE_CAPACITY = 32`
-frames of `RELAY_BUFFER_SIZE` (16 KiB) each (≈ 512 KiB), and the **shared**
-carrier reader drops a flow whose queue overflows rather than
-head-of-line-blocking every other flow on that carrier.
+originally the per-flow inbound queue was a fixed 32 frames of
+`RELAY_BUFFER_SIZE` (`16364` bytes, ≈ 512 KiB; now sized dynamically via
+`flow_frame_queue_capacity(...)`), and the **shared** carrier reader drops a
+flow whose queue overflows rather than head-of-line-blocking every other flow
+on that carrier.
 
 - **This affects both carriers under consumer starvation.** QUIC transport flow
   control paces the *transport*, so on an unloaded machine a QUIC flow sustains;
@@ -84,8 +85,8 @@ head-of-line-blocking every other flow on that carrier.
 
 **Mitigation applied — the byte limit now governs, not a fixed frame count.**
 Both per-flow queues (the client's inbound frame queue and the server's
-client-to-target write queue) were a fixed 32 frames, so for 16 KiB frames a
-flow was shed at ≈ 512 KiB regardless of the configured byte budget. They are
+client-to-target write queue) were a fixed 32 frames, so for 16364-byte (~16 KiB)
+frames a flow was shed at ≈ 512 KiB regardless of the configured byte budget. They are
 now sized from `max_buffered_bytes_per_flow` (`flow_frame_queue_capacity` /
 `target_write_queue_capacity`), so the configured per-flow byte limit is the
 real shed threshold — the default 2 MiB (up to 16 MiB) instead of 512 KiB.
@@ -101,7 +102,7 @@ carriers and places each new flow on the least-loaded one, opening another
 carrier when the rest are at their stream limit. A bulk flow's shedding or
 backpressure is therefore confined to its own carrier instead of every flow, and
 a lone bulk flow tends to sit on its own carrier. See
-`ClientSessionManager::session_for_new_flow` in `crates/uk-client/src/relay.rs`.
+`ClientSessionManager::admission_for_new_flow` in `crates/uk-client/src/relay/session_manager.rs`.
 
 **Remaining future work:**
 
@@ -114,23 +115,26 @@ a lone bulk flow tends to sit on its own carrier. See
 
 ## §13 buffer bump revisited
 
-Given the finding above, raising `RELAY_BUFFER_SIZE` to 32 KiB in isolation is
-*not* a safe throughput win — it enlarges bursts and lowers the effective
-single-flow shed threshold. Any buffer/queue tuning must be evaluated together
-with `FLOW_FRAME_QUEUE_CAPACITY` and the pool, using this harness.
+Given the finding above, raising `RELAY_BUFFER_SIZE` (default `16364` bytes) to
+32 KiB in isolation is *not* a safe throughput win — it enlarges bursts, splits
+frames across multiple TLS 1.3 records, and lowers the effective single-flow
+shed threshold. Any buffer/queue tuning must be evaluated together with
+`flow_frame_queue_capacity(...)` / `target_write_queue_capacity(...)` and the
+pool, using this harness.
 
 ## Soak / chaos stability
 
-`soak_sustained_relay_and_chaos` (also `#[ignore]`d) keeps
-`SOAK_CONCURRENCY = 16` persistent flows continuously ping-ponging through one
-long-lived client session while injecting denied-target flows at 20/s, then
-confirms every byte is intact and the session is still healthy. It uses
-persistent flows rather than connect churn, so it does not exhaust ephemeral
-ports over long runs. Duration via `UK_SOAK_SECONDS` (default 2):
+`soak_sustained_relay_and_chaos` (runs in CI at the 2 s default; no `--ignored`
+flag needed) keeps `SOAK_CONCURRENCY = 16` persistent flows continuously
+ping-ponging through one long-lived client session while injecting
+denied-target flows at 20/s, then confirms every byte is intact and the session
+is still healthy. It uses persistent flows rather than connect churn, so it
+does not exhaust ephemeral ports over long runs. Duration via `UK_SOAK_SECONDS`
+(default 2):
 
 ```sh
 UK_SOAK_SECONDS=86400 cargo test -p uk-client --test tcp_relay_e2e --release -- \
-    --ignored --nocapture soak_sustained_relay_and_chaos
+    --nocapture soak_sustained_relay_and_chaos
 ```
 
 Observed (Apple-silicon dev machine, `/usr/bin/time -l`):
@@ -173,9 +177,12 @@ The pool roughly halves median interactive latency and cuts the p99 tail by
 the shared per-session writer and carrier reader. This is the measurable payoff
 of the §13 bulk/latency separation.
 
-## Transport masking micro-benchmarks
+## Historical legacy transport masking micro-benchmarks (archived `uk-mask`)
 
-`cargo bench -p uk-mask` (Apple M-series, release). The masking layer's
+Historical baseline from `cargo bench -p uk-mask` (Apple M-series, release;
+`uk-mask` is now archived under
+[`archive/legacy-mask/`](../archive/legacy-mask/README.md) and superseded by
+`uk-stealth`). The legacy masking layer's
 steady-state cost is one ChaCha20 pass per direction; the admission gate's cost
 is a handful of HMAC-SHA256 evaluations — both are far below a rustls
 certificate signature, which is exactly the point of gating admission on the
@@ -201,10 +208,10 @@ every blind probe.
 
 ## Outstanding performance work
 
-1. **Vectored/coalesced writes** across frames (measure with the harness first).
-2. **Latency-class hinting** — the pool spreads by load only; a future signal
+1. **Latency-class hinting** — the pool spreads by load only; a future signal
    could pin known-bulk flows to a dedicated carrier explicitly rather than
    statistically.
 
-The previously-outstanding client connection pool item is done and measured; see
-the §13 conformance table and the isolation numbers above.
+The previously-outstanding vectored-write (`write_frame`) and client connection
+pool items are done and measured; see the §13 conformance table and the
+isolation numbers above.

@@ -91,6 +91,10 @@ pub(crate) struct ClientMetrics {
     established_sessions_total: AtomicU64,
     active_sessions: AtomicU64,
     draining_sessions: AtomicU64,
+    /// Number of currently active sessions that are NOT draining. Maintained
+    /// as a single atomic counter so `is_ready()` never suffers a torn read
+    /// across `active_sessions` and `draining_sessions`.
+    ready_sessions: AtomicU64,
     flow_open_requests_total: [AtomicU64; PROTOCOL_COUNT],
     opened_flows_total: [AtomicU64; PROTOCOL_COUNT],
     active_flows: [AtomicU64; PROTOCOL_COUNT],
@@ -104,8 +108,8 @@ impl ClientMetrics {
         self.ready.store(ready, Ordering::Release);
     }
 
-    fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire) && self.active_sessions.load(Ordering::Relaxed) > 0
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && self.ready_sessions.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn set_config_generation(&self, generation: u64) {
@@ -173,17 +177,21 @@ impl ClientMetrics {
         self.established_sessions_total
             .fetch_add(1, Ordering::Relaxed);
         self.active_sessions.fetch_add(1, Ordering::Relaxed);
+        self.ready_sessions.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn record_session_closed(&self, was_draining: bool) {
         self.active_sessions.fetch_sub(1, Ordering::Relaxed);
         if was_draining {
             self.draining_sessions.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            self.ready_sessions.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     pub(crate) fn record_session_draining(&self) {
         self.draining_sessions.fetch_add(1, Ordering::Relaxed);
+        self.ready_sessions.fetch_sub(1, Ordering::AcqRel);
     }
 
     pub(crate) fn record_flow_open_request(&self, protocol: RelayProtocol) {
@@ -436,7 +444,7 @@ pub(crate) async fn serve(
                 break;
             }
             accepted = listener.accept() => {
-                let (mut stream, peer) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(connection) => connection,
                     Err(err) => {
                         warn!(event = "client.observability.accept_error", error = %err);
@@ -444,23 +452,20 @@ pub(crate) async fn serve(
                         continue;
                     }
                 };
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    debug!(event = "client.observability.connection_limit", peer = %peer);
-                    let _ = stream.shutdown().await;
-                    continue;
-                };
-                let metrics = Arc::clone(&metrics);
-                connections.spawn(async move {
-                    let _permit = permit;
-                    if let Err(err) = serve_connection(&mut stream, &metrics).await {
-                        debug!(event = "client.observability.request_error", peer = %peer, error = %err);
-                    }
-                });
+                spawn_observability_connection(
+                    &mut connections,
+                    &permits,
+                    &metrics,
+                    stream,
+                    peer,
+                )
+                .await;
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 if let Some(Err(err)) = joined {
                     warn!(event = "client.observability.task_error", error = %err);
                 }
+                reap_completed_connections(&mut connections);
             }
         }
     }
@@ -468,6 +473,39 @@ pub(crate) async fn serve(
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     info!(event = "client.observability.shutdown");
+}
+
+async fn spawn_observability_connection(
+    connections: &mut JoinSet<()>,
+    permits: &Arc<Semaphore>,
+    metrics: &Arc<ClientMetrics>,
+    mut stream: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+) {
+    // Reap completed tasks before acquiring a slot or spawning so sustained
+    // short-lived probe churn cannot accumulate zombie JoinSet entries if
+    // `listener.accept()` repeatedly outruns `connections.join_next()`.
+    reap_completed_connections(connections);
+    let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+        debug!(event = "client.observability.connection_limit", peer = %peer);
+        let _ = stream.shutdown().await;
+        return;
+    };
+    let metrics = Arc::clone(metrics);
+    connections.spawn(async move {
+        let _permit = permit;
+        if let Err(err) = serve_connection(&mut stream, &metrics).await {
+            debug!(event = "client.observability.request_error", peer = %peer, error = %err);
+        }
+    });
+}
+
+fn reap_completed_connections(connections: &mut JoinSet<()>) {
+    while let Some(joined) = connections.try_join_next() {
+        if let Err(err) = joined {
+            warn!(event = "client.observability.task_error", error = %err);
+        }
+    }
 }
 
 async fn serve_connection<S>(stream: &mut S, metrics: &ClientMetrics) -> io::Result<()>
@@ -490,7 +528,11 @@ mod tests {
         metrics.record_session_connect_attempt();
         metrics.record_session_connect_failure();
         metrics.record_endpoint_attempt(EndpointAttemptOutcome::Failed(EndpointFailurePhase::Tls));
+        metrics.record_endpoint_attempt(EndpointAttemptOutcome::Failed(
+            EndpointFailurePhase::FallbackDetected,
+        ));
         metrics.record_endpoint_attempt(EndpointAttemptOutcome::Succeeded);
+        metrics.record_session_established();
         metrics.record_session_established();
         metrics.record_session_draining();
         let _flow = metrics.begin_flow(RelayProtocol::Tcp);
@@ -507,12 +549,15 @@ mod tests {
         );
         assert!(
             rendered
-                .contains("uncrowned_king_client_endpoint_attempts_total{outcome=\"failure\"} 1\n")
+                .contains("uncrowned_king_client_endpoint_attempts_total{outcome=\"failure\"} 2\n")
         );
         assert!(
             rendered.contains("uncrowned_king_client_endpoint_failures_total{phase=\"tls\"} 1\n")
         );
-        assert!(rendered.contains("uncrowned_king_client_active_sessions 1\n"));
+        assert!(rendered.contains(
+            "uncrowned_king_client_endpoint_failures_total{phase=\"fallback_detected\"} 1\n"
+        ));
+        assert!(rendered.contains("uncrowned_king_client_active_sessions 2\n"));
         assert!(rendered.contains("uncrowned_king_client_draining_sessions 1\n"));
         assert!(rendered.contains(
             "uncrowned_king_client_relay_bytes_total{protocol=\"tcp\",direction=\"local_to_server\"} 42\n"
@@ -547,6 +592,63 @@ mod tests {
                 .await
                 .contains("503 Service Unavailable")
         );
+    }
+
+    #[tokio::test]
+    async fn readiness_is_false_when_all_active_sessions_are_draining() {
+        let metrics = Arc::new(ClientMetrics::default());
+        metrics.set_ready(true);
+        metrics.record_session_established();
+        assert!(metrics.is_ready());
+        assert!(request(&metrics, "/readyz").await.contains("200 OK"));
+
+        // When the only active session transitions to draining, no non-draining
+        // carrier remains available for new flows, so /readyz must return 503.
+        metrics.record_session_draining();
+        assert!(!metrics.is_ready());
+        assert!(
+            request(&metrics, "/readyz")
+                .await
+                .contains("503 Service Unavailable")
+        );
+        assert!(metrics.render().contains("uncrowned_king_client_ready 0\n"));
+
+        // Establishing a replacement live session restores readiness immediately.
+        metrics.record_session_established();
+        assert!(metrics.is_ready());
+        assert!(request(&metrics, "/readyz").await.contains("200 OK"));
+
+        // Closing the drained session keeps readiness healthy via the replacement.
+        metrics.record_session_closed(true);
+        assert!(metrics.is_ready());
+        assert!(request(&metrics, "/readyz").await.contains("200 OK"));
+
+        // Draining the replacement drops readiness back to 503 immediately and
+        // closing it afterwards (with `was_draining = true`) keeps readiness
+        // false without touching `ready_sessions` or causing a torn read.
+        metrics.record_session_draining();
+        assert!(!metrics.is_ready());
+        metrics.record_session_closed(true);
+        assert!(!metrics.is_ready());
+        assert!(
+            request(&metrics, "/readyz")
+                .await
+                .contains("503 Service Unavailable")
+        );
+
+        // Non-draining close decrements `ready_sessions` directly.
+        metrics.record_session_established();
+        metrics.record_session_established();
+        metrics.record_session_draining();
+        assert!(metrics.is_ready());
+        metrics.record_session_closed(false);
+        assert!(!metrics.is_ready());
+        metrics.record_session_closed(true);
+        assert!(!metrics.is_ready());
+        let rendered = metrics.render();
+        assert!(rendered.contains("uncrowned_king_client_active_sessions 0\n"));
+        assert!(rendered.contains("uncrowned_king_client_draining_sessions 0\n"));
+        assert!(rendered.contains("uncrowned_king_client_ready 0\n"));
     }
 
     async fn request(metrics: &Arc<ClientMetrics>, path: &str) -> String {
@@ -602,11 +704,61 @@ mod tests {
         metrics.record_session_connect_attempt();
         metrics.record_endpoint_attempt(EndpointAttemptOutcome::Succeeded);
         metrics.record_endpoint_attempt(EndpointAttemptOutcome::Failed(EndpointFailurePhase::Tls));
+        metrics.record_endpoint_attempt(EndpointAttemptOutcome::Failed(
+            EndpointFailurePhase::FallbackDetected,
+        ));
         metrics.record_flow_open_request(RelayProtocol::Tcp);
         metrics.record_flow_open_request(RelayProtocol::Udp);
         metrics.record_relay_bytes(RelayProtocol::Tcp, RelayDirection::LocalToServer, 42);
 
         let rendered = metrics.render();
         assert_prometheus_spec_conformance(&rendered);
+    }
+
+    #[test]
+    fn endpoint_failure_phase_all_indices_and_labels_are_unique_and_dense() {
+        let mut seen_labels = std::collections::HashSet::new();
+        for (expected_idx, phase) in EndpointFailurePhase::ALL.iter().enumerate() {
+            assert_eq!(phase.index(), expected_idx);
+            assert!(!phase.label().is_empty());
+            assert!(seen_labels.insert(phase.label()));
+        }
+        assert!(seen_labels.contains("fallback_detected"));
+    }
+
+    #[tokio::test]
+    async fn c9_01_spawn_observability_connection_pre_reaps_completed_tasks_under_churn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let metrics = Arc::new(ClientMetrics::default());
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let mut connections = JoinSet::new();
+
+        for idx in 0..64 {
+            let client = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+            let (server, peer) = listener.accept().await.unwrap();
+            drop(client);
+
+            spawn_observability_connection(&mut connections, &permits, &metrics, server, peer)
+                .await;
+            assert!(
+                connections.len() <= MAX_CONNECTIONS,
+                "observability JoinSet grew past MAX_CONNECTIONS ({MAX_CONNECTIONS}) at iteration {idx}: {}",
+                connections.len()
+            );
+
+            let deadline = time::Instant::now() + std::time::Duration::from_secs(2);
+            while permits.available_permits() < MAX_CONNECTIONS {
+                assert!(time::Instant::now() < deadline);
+                tokio::task::yield_now().await;
+            }
+            tokio::task::yield_now().await;
+        }
+        reap_completed_connections(&mut connections);
+        assert_eq!(
+            connections.len(),
+            0,
+            "all completed observability tasks must be reaped without awaiting join_next"
+        );
     }
 }

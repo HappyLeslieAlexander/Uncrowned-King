@@ -38,7 +38,7 @@ use uk_proto::observability::{
 const PROTOCOL_COUNT: usize = 2;
 const OPEN_FAILURE_COUNT: usize = 5;
 const DIRECTION_COUNT: usize = 2;
-const HANDSHAKE_FAILURE_COUNT: usize = 7;
+const HANDSHAKE_FAILURE_COUNT: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HandshakeFailureReason {
@@ -49,6 +49,11 @@ pub(super) enum HandshakeFailureReason {
     /// so alerting can separate credential guessing (grows with attempts)
     /// from captured-response replay (grows with retransmission).
     Replay,
+    /// The server rejected a valid handshake due to internal resource
+    /// saturation (for example, `ReplayCache` reached `replay_cache_max_entries`
+    /// with unexpired entries) — distinct from `Replay` and `Auth` so valid
+    /// clients are neither misreported as replay attackers nor IP-banned.
+    ResourceLimit,
     Protocol,
     Io,
     Other,
@@ -60,6 +65,7 @@ impl HandshakeFailureReason {
         Self::Timeout,
         Self::Auth,
         Self::Replay,
+        Self::ResourceLimit,
         Self::Protocol,
         Self::Io,
         Self::Other,
@@ -71,9 +77,10 @@ impl HandshakeFailureReason {
             Self::Timeout => 1,
             Self::Auth => 2,
             Self::Replay => 3,
-            Self::Protocol => 4,
-            Self::Io => 5,
-            Self::Other => 6,
+            Self::ResourceLimit => 4,
+            Self::Protocol => 5,
+            Self::Io => 6,
+            Self::Other => 7,
         }
     }
 
@@ -83,6 +90,7 @@ impl HandshakeFailureReason {
             Self::Timeout => "timeout",
             Self::Auth => "auth",
             Self::Replay => "replay",
+            Self::ResourceLimit => "resource_limit",
             Self::Protocol => "protocol",
             Self::Io => "io",
             Self::Other => "other",
@@ -177,6 +185,30 @@ impl RelayDirection {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum FallbackDirection {
+    ClientToUpstream,
+    UpstreamToClient,
+}
+
+impl FallbackDirection {
+    const ALL: [Self; DIRECTION_COUNT] = [Self::ClientToUpstream, Self::UpstreamToClient];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::ClientToUpstream => 0,
+            Self::UpstreamToClient => 1,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ClientToUpstream => "client_to_upstream",
+            Self::UpstreamToClient => "upstream_to_client",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ServerMetrics {
     ready: AtomicBool,
@@ -188,8 +220,13 @@ pub(super) struct ServerMetrics {
     rate_limited_connections_total: AtomicU64,
     rejected_pre_auth_connections_total: AtomicU64,
     quic_retries_total: AtomicU64,
-    mask_prelude_rejects_total: AtomicU64,
-    mask_replay_rejects_total: AtomicU64,
+    stealth_fallback_total: AtomicU64,
+    stealth_active_fallbacks: AtomicU64,
+    stealth_replay_rejects_total: AtomicU64,
+    stealth_probe_failures_total: AtomicU64,
+    stealth_own_cert_spki_conflicts_total: AtomicU64,
+    stealth_own_cert_blocked_connections_total: AtomicU64,
+    stealth_fallback_bytes_total: [AtomicU64; DIRECTION_COUNT],
     rejected_handshakes_total: AtomicU64,
     failed_handshakes_total: AtomicU64,
     handshake_failures_total: [AtomicU64; HANDSHAKE_FAILURE_COUNT],
@@ -278,14 +315,43 @@ impl ServerMetrics {
         self.quic_retries_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn record_mask_prelude_reject(&self) {
-        self.mask_prelude_rejects_total
+    pub(super) fn record_stealth_fallback(&self) {
+        self.stealth_fallback_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn begin_stealth_fallback(self: &Arc<Self>) -> ActiveMetricGuard {
+        self.stealth_active_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
+        ActiveMetricGuard::new(Arc::clone(self), ActiveMetric::StealthFallback)
+    }
+
+    pub(super) fn record_stealth_replay_reject(&self) {
+        self.stealth_replay_rejects_total
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn record_mask_replay_reject(&self) {
-        self.mask_replay_rejects_total
+    pub(super) fn record_stealth_probe_failure(&self) {
+        self.stealth_probe_failures_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_stealth_own_cert_spki_conflict(&self) {
+        self.stealth_own_cert_spki_conflicts_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_stealth_own_cert_blocked_connection(&self) {
+        self.stealth_own_cert_blocked_connections_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_stealth_fallback_bytes(&self, direction: FallbackDirection, bytes: u64) {
+        self.stealth_fallback_bytes_total[direction.index()].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_stealth_fallback_stats(&self, stats: uk_stealth::FallbackRelayStats) {
+        self.record_stealth_fallback_bytes(FallbackDirection::ClientToUpstream, stats.c2u_bytes);
+        self.record_stealth_fallback_bytes(FallbackDirection::UpstreamToClient, stats.u2c_bytes);
     }
 
     pub(super) fn record_rejected_handshake(&self) {
@@ -348,8 +414,17 @@ impl ServerMetrics {
     }
 
     pub(super) fn render(&self) -> String {
+        let mut output = self.render_scalar_metrics();
+        self.render_handshake_failure_metrics(&mut output);
+        self.render_stealth_fallback_metrics(&mut output);
+        self.render_flow_metrics(&mut output);
+        output
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_scalar_metrics(&self) -> String {
         let ready = u8::from(self.is_ready());
-        let mut output = format!(
+        format!(
             concat!(
                 "# HELP uncrowned_king_server_ready Whether the relay listener is ready to accept connections.\n",
                 "# TYPE uncrowned_king_server_ready gauge\n",
@@ -378,12 +453,24 @@ impl ServerMetrics {
                 "# HELP uncrowned_king_server_quic_retries_total Stateless QUIC Retry tokens issued for source address validation.\n",
                 "# TYPE uncrowned_king_server_quic_retries_total counter\n",
                 "uncrowned_king_server_quic_retries_total {quic_retries_total}\n",
-                "# HELP uncrowned_king_server_mask_prelude_rejects_total Masking preludes rejected before TLS admission.\n",
-                "# TYPE uncrowned_king_server_mask_prelude_rejects_total counter\n",
-                "uncrowned_king_server_mask_prelude_rejects_total {mask_prelude_rejects_total}\n",
-                "# HELP uncrowned_king_server_mask_replay_rejects_total Masking preludes rejected by replay window checks.\n",
-                "# TYPE uncrowned_king_server_mask_replay_rejects_total counter\n",
-                "uncrowned_king_server_mask_replay_rejects_total {mask_replay_rejects_total}\n",
+                "# HELP uncrowned_king_server_stealth_fallback_total Connections transparently relayed to stealth fallback_dest.\n",
+                "# TYPE uncrowned_king_server_stealth_fallback_total counter\n",
+                "uncrowned_king_server_stealth_fallback_total {stealth_fallback_total}\n",
+                "# HELP uncrowned_king_server_stealth_active_fallbacks Connections currently relaying to stealth fallback_dest.\n",
+                "# TYPE uncrowned_king_server_stealth_active_fallbacks gauge\n",
+                "uncrowned_king_server_stealth_active_fallbacks {stealth_active_fallbacks}\n",
+                "# HELP uncrowned_king_server_stealth_replay_rejects_total Stealth ClientHello packets rejected by replay protection.\n",
+                "# TYPE uncrowned_king_server_stealth_replay_rejects_total counter\n",
+                "uncrowned_king_server_stealth_replay_rejects_total {stealth_replay_rejects_total}\n",
+                "# HELP uncrowned_king_server_stealth_probe_failures_total Failed background or startup probes to stealth fallback_dest.\n",
+                "# TYPE uncrowned_king_server_stealth_probe_failures_total counter\n",
+                "uncrowned_king_server_stealth_probe_failures_total {stealth_probe_failures_total}\n",
+                "# HELP uncrowned_king_server_stealth_own_cert_spki_conflicts_total Detected own_cert leaf SPKI collisions against stealth fallback_dest.\n",
+                "# TYPE uncrowned_king_server_stealth_own_cert_spki_conflicts_total counter\n",
+                "uncrowned_king_server_stealth_own_cert_spki_conflicts_total {stealth_own_cert_spki_conflicts_total}\n",
+                "# HELP uncrowned_king_server_stealth_own_cert_blocked_connections_total Incoming own_cert connections closed with zero bytes forwarded to fallback_dest.\n",
+                "# TYPE uncrowned_king_server_stealth_own_cert_blocked_connections_total counter\n",
+                "uncrowned_king_server_stealth_own_cert_blocked_connections_total {stealth_own_cert_blocked_connections_total}\n",
                 "# HELP uncrowned_king_server_rejected_handshakes_total Carrier connections rejected by the handshake concurrency limit.\n",
                 "# TYPE uncrowned_king_server_rejected_handshakes_total counter\n",
                 "uncrowned_king_server_rejected_handshakes_total {rejected_handshakes_total}\n",
@@ -430,8 +517,18 @@ impl ServerMetrics {
                 .rejected_pre_auth_connections_total
                 .load(Ordering::Relaxed),
             quic_retries_total = self.quic_retries_total.load(Ordering::Relaxed),
-            mask_prelude_rejects_total = self.mask_prelude_rejects_total.load(Ordering::Relaxed),
-            mask_replay_rejects_total = self.mask_replay_rejects_total.load(Ordering::Relaxed),
+            stealth_fallback_total = self.stealth_fallback_total.load(Ordering::Relaxed),
+            stealth_active_fallbacks = self.stealth_active_fallbacks.load(Ordering::Relaxed),
+            stealth_replay_rejects_total =
+                self.stealth_replay_rejects_total.load(Ordering::Relaxed),
+            stealth_probe_failures_total =
+                self.stealth_probe_failures_total.load(Ordering::Relaxed),
+            stealth_own_cert_spki_conflicts_total = self
+                .stealth_own_cert_spki_conflicts_total
+                .load(Ordering::Relaxed),
+            stealth_own_cert_blocked_connections_total = self
+                .stealth_own_cert_blocked_connections_total
+                .load(Ordering::Relaxed),
             rejected_handshakes_total = self.rejected_handshakes_total.load(Ordering::Relaxed),
             failed_handshakes_total = self.failed_handshakes_total.load(Ordering::Relaxed),
             active_handshakes = self.active_handshakes.load(Ordering::Relaxed),
@@ -443,10 +540,23 @@ impl ServerMetrics {
             global_buffered_bytes_limit = self.global_buffered_bytes_limit.load(Ordering::Acquire),
             global_active_flows = self.global_active_flows.load(Ordering::Acquire),
             global_active_flows_limit = self.global_active_flows_limit.load(Ordering::Acquire),
+        )
+    }
+
+    fn render_stealth_fallback_metrics(&self, output: &mut String) {
+        output.push_str(
+            "# HELP uncrowned_king_server_stealth_fallback_bytes_total Payload bytes transparently relayed to or from stealth fallback_dest.\n\
+# TYPE uncrowned_king_server_stealth_fallback_bytes_total counter\n",
         );
-        self.render_handshake_failure_metrics(&mut output);
-        self.render_flow_metrics(&mut output);
-        output
+        for direction in FallbackDirection::ALL {
+            writeln!(
+                output,
+                "uncrowned_king_server_stealth_fallback_bytes_total{{direction=\"{}\"}} {}",
+                direction.label(),
+                self.stealth_fallback_bytes_total[direction.index()].load(Ordering::Relaxed)
+            )
+            .expect("writing metrics to a String cannot fail");
+        }
     }
 
     fn render_handshake_failure_metrics(&self, output: &mut String) {
@@ -551,6 +661,7 @@ impl ServerMetrics {
 enum ActiveMetric {
     Handshake,
     Session,
+    StealthFallback,
 }
 
 pub(super) struct ActiveMetricGuard {
@@ -569,6 +680,7 @@ impl Drop for ActiveMetricGuard {
         let gauge = match self.metric {
             ActiveMetric::Handshake => &self.metrics.active_handshakes,
             ActiveMetric::Session => &self.metrics.active_sessions,
+            ActiveMetric::StealthFallback => &self.metrics.stealth_active_fallbacks,
         };
         gauge.fetch_sub(1, Ordering::Relaxed);
     }
@@ -584,6 +696,42 @@ impl Drop for ActiveFlowGuard {
     fn drop(&mut self) {
         self.metrics.active_flows[self.protocol.index()].fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+fn log_connection_task_result(result: Option<Result<(), tokio::task::JoinError>>) {
+    if let Some(Err(err)) = result {
+        warn!(event = "server.observability.task_error", error = %err);
+    }
+}
+
+fn reap_completed_connections(connections: &mut JoinSet<()>) {
+    while let Some(joined) = connections.try_join_next() {
+        log_connection_task_result(Some(joined));
+    }
+}
+
+fn spawn_observability_connection(
+    connections: &mut JoinSet<()>,
+    permits: &Arc<Semaphore>,
+    mut stream: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+    metrics: &Arc<ServerMetrics>,
+) {
+    reap_completed_connections(connections);
+    let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+        debug!(event = "server.observability.connection_limit", peer = %peer);
+        // Drop instead of awaiting shutdown — a slow peer would
+        // stall the accept loop.
+        drop(stream);
+        return;
+    };
+    let metrics = Arc::clone(metrics);
+    connections.spawn(async move {
+        let _permit = permit;
+        if let Err(err) = serve_connection(&mut stream, &metrics).await {
+            debug!(event = "server.observability.request_error", peer = %peer, error = %err);
+        }
+    });
 }
 
 pub(super) async fn serve(
@@ -609,7 +757,8 @@ pub(super) async fn serve(
                 break;
             }
             accepted = listener.accept() => {
-                let (mut stream, peer) = match accepted {
+                reap_completed_connections(&mut connections);
+                let (stream, peer) = match accepted {
                     Ok(connection) => connection,
                     Err(err) => {
                         warn!(event = "server.observability.accept_error", error = %err);
@@ -617,25 +766,11 @@ pub(super) async fn serve(
                         continue;
                     }
                 };
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    debug!(event = "server.observability.connection_limit", peer = %peer);
-                    // Drop instead of awaiting shutdown — a slow peer would
-                    // stall the accept loop.
-                    drop(stream);
-                    continue;
-                };
-                let metrics = Arc::clone(&metrics);
-                connections.spawn(async move {
-                    let _permit = permit;
-                    if let Err(err) = serve_connection(&mut stream, &metrics).await {
-                        debug!(event = "server.observability.request_error", peer = %peer, error = %err);
-                    }
-                });
+                spawn_observability_connection(&mut connections, &permits, stream, peer, &metrics);
             }
             joined = connections.join_next(), if !connections.is_empty() => {
-                if let Some(Err(err)) = joined {
-                    warn!(event = "server.observability.task_error", error = %err);
-                }
+                log_connection_task_result(joined);
+                reap_completed_connections(&mut connections);
             }
         }
     }
@@ -707,8 +842,18 @@ mod tests {
         metrics.record_rejected_handshake();
         metrics.record_failed_handshake(HandshakeFailureReason::Auth);
         metrics.record_failed_handshake(HandshakeFailureReason::Replay);
+        metrics.record_failed_handshake(HandshakeFailureReason::ResourceLimit);
         let handshake = metrics.begin_handshake();
         let session = metrics.begin_session();
+        let fallback = metrics.begin_stealth_fallback();
+        metrics.record_stealth_fallback();
+        metrics.record_stealth_probe_failure();
+        metrics.record_stealth_own_cert_spki_conflict();
+        metrics.record_stealth_own_cert_blocked_connection();
+        metrics.record_stealth_fallback_stats(uk_stealth::FallbackRelayStats {
+            c2u_bytes: 77,
+            u2c_bytes: 88,
+        });
         metrics.record_rejected_session();
         metrics.record_flow_open_request(RelayProtocol::Tcp);
         metrics.record_flow_open_request(RelayProtocol::Udp);
@@ -743,7 +888,26 @@ mod tests {
             response
                 .contains("uncrowned_king_server_handshake_failures_total{reason=\"replay\"} 1\n")
         );
+        assert!(response.contains(
+            "uncrowned_king_server_handshake_failures_total{reason=\"resource_limit\"} 1\n"
+        ));
         assert!(response.contains("uncrowned_king_server_active_sessions 1\n"));
+        assert!(response.contains("uncrowned_king_server_stealth_fallback_total 1\n"));
+        assert!(response.contains("uncrowned_king_server_stealth_active_fallbacks 1\n"));
+        assert!(response.contains("uncrowned_king_server_stealth_probe_failures_total 1\n"));
+        assert!(
+            response.contains("uncrowned_king_server_stealth_own_cert_spki_conflicts_total 1\n")
+        );
+        assert!(
+            response
+                .contains("uncrowned_king_server_stealth_own_cert_blocked_connections_total 1\n")
+        );
+        assert!(response.contains(
+            "uncrowned_king_server_stealth_fallback_bytes_total{direction=\"client_to_upstream\"} 77\n"
+        ));
+        assert!(response.contains(
+            "uncrowned_king_server_stealth_fallback_bytes_total{direction=\"upstream_to_client\"} 88\n"
+        ));
         assert!(response.contains("uncrowned_king_server_global_buffered_bytes 300\n"));
         assert!(response.contains("uncrowned_king_server_global_buffered_bytes_limit 1024\n"));
         assert!(response.contains("uncrowned_king_server_global_active_flows 4\n"));
@@ -762,10 +926,12 @@ mod tests {
 
         drop(handshake);
         drop(session);
+        drop(fallback);
         drop(flow);
         let response = request(metrics, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(response.contains("uncrowned_king_server_active_handshakes 0\n"));
         assert!(response.contains("uncrowned_king_server_active_sessions 0\n"));
+        assert!(response.contains("uncrowned_king_server_stealth_active_fallbacks 0\n"));
         assert!(response.contains("uncrowned_king_server_active_flows{protocol=\"tcp\"} 0\n"));
     }
 
@@ -843,10 +1009,84 @@ mod tests {
         metrics.record_failed_handshake(HandshakeFailureReason::Auth);
         metrics.record_rate_limited_connection();
         metrics.record_rejected_pre_auth_connection();
+        metrics.record_stealth_fallback();
+        metrics.record_stealth_probe_failure();
+        metrics.record_stealth_own_cert_spki_conflict();
+        metrics.record_stealth_own_cert_blocked_connection();
+        metrics.record_stealth_fallback_stats(uk_stealth::FallbackRelayStats {
+            c2u_bytes: 10,
+            u2c_bytes: 20,
+        });
 
         let rendered = metrics.render();
         assert_prometheus_spec_conformance(&rendered);
         assert!(rendered.contains("uncrowned_king_server_rate_limited_connections_total 1\n"));
         assert!(rendered.contains("uncrowned_king_server_rejected_pre_auth_connections_total 1\n"));
+        assert!(rendered.contains("uncrowned_king_server_stealth_probe_failures_total 1\n"));
+        assert!(
+            rendered.contains("uncrowned_king_server_stealth_own_cert_spki_conflicts_total 1\n")
+        );
+        assert!(
+            rendered
+                .contains("uncrowned_king_server_stealth_own_cert_blocked_connections_total 1\n")
+        );
+        assert!(rendered.contains(
+            "uncrowned_king_server_stealth_fallback_bytes_total{direction=\"client_to_upstream\"} 10\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn c9_01_observability_spawn_pre_reaps_completed_tasks_without_linear_buildup() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let metrics = Arc::new(ServerMetrics::default());
+        let max_conc = 4_usize;
+        let permits = Arc::new(Semaphore::new(max_conc));
+        let mut connections = JoinSet::new();
+
+        // Simulate a continuous flood of short-lived probe connections without
+        // ever calling `connections.join_next().await` (worst-case `select!`
+        // producer skew). Pre-reaping must keep `JoinSet::len()` strictly
+        // bounded by `max_conc` rather than growing linearly with accept count.
+        let total_flood = 96_usize;
+        for _ in 0..total_flood {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, peer) = listener.accept().await.unwrap();
+            spawn_observability_connection(&mut connections, &permits, server, peer, &metrics);
+            assert!(
+                connections.len() <= max_conc,
+                "JoinSet length {} exceeded concurrency bound {max_conc}",
+                connections.len()
+            );
+
+            client
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+            // Wait deterministically until the server task releases its permit
+            // and finishes its final poll so the next spawn exercises pre-reaping.
+            let all_permits = Arc::clone(&permits)
+                .acquire_many_owned(u32::try_from(max_conc).unwrap())
+                .await
+                .unwrap();
+            drop(all_permits);
+            tokio::task::yield_now().await;
+        }
+
+        // Also verify pre-reaping handles abnormally exited (cancelled) tasks cleanly.
+        let abort_handle = connections.spawn(std::future::pending::<()>());
+        abort_handle.abort();
+        tokio::task::yield_now().await;
+
+        reap_completed_connections(&mut connections);
+        assert!(
+            connections.is_empty(),
+            "all completed and cancelled observability tasks must be reaped, remaining={}",
+            connections.len()
+        );
     }
 }

@@ -11,6 +11,7 @@ pub(crate) mod udp;
 mod tests;
 
 pub(crate) use context::{
-    GlobalBufferControl, GlobalFlowBudget, RelayLimitConfig, RelayLimits, ServerCarrier,
+    GlobalBufferControl, GlobalFlowBudget, MIN_BUFFERED_TARGET_FRAME_CHARGE, RelayLimitConfig,
+    RelayLimits, ServerCarrier,
 };
 pub(crate) use session::relay_session;

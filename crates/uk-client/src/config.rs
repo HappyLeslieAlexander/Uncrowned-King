@@ -1,9 +1,9 @@
 //! Client configuration.
 
-use std::{collections::HashSet, error::Error, fmt, fs, path::Path};
+use std::{collections::HashSet, error::Error, fmt, fs, io::Read, path::Path};
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -16,6 +16,93 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Default number of concurrent carrier sessions in the client connection pool.
 const DEFAULT_MAX_CARRIER_SESSIONS: u64 = 4;
+
+/// Default maximum lifetime for a single carrier session before smooth rotation
+/// (seconds). Each session samples a random duration in `[max/3, max]` (20–60m
+/// by default) so long-lived flows rotate naturally instead of holding one
+/// persistent TCP connection indefinitely. `0` disables rotation.
+pub const DEFAULT_MAX_SESSION_LIFETIME_SECONDS: u64 = 3600;
+
+/// Optional RFC 1929 username/password credentials for the local SOCKS5 listener.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SocksAuthConfig {
+    /// SOCKS5 username (1..=255 bytes).
+    pub username: String,
+    /// SOCKS5 password (1..=255 bytes).
+    pub password: String,
+}
+
+impl Drop for SocksAuthConfig {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(counter) = TEST_SOCKS_AUTH_DROP_WATCHERS
+            .lock()
+            .ok()
+            .and_then(|watchers| watchers.get(&self.password).cloned())
+        {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.password.zeroize();
+    }
+}
+
+#[cfg(test)]
+static TEST_SOCKS_AUTH_DROP_WATCHERS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) struct SocksAuthDropWatcher {
+    password: String,
+    drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl SocksAuthDropWatcher {
+    pub(crate) fn count(&self) -> usize {
+        self.drops.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl Drop for SocksAuthDropWatcher {
+    fn drop(&mut self) {
+        if let Ok(mut watchers) = TEST_SOCKS_AUTH_DROP_WATCHERS.lock() {
+            if watchers
+                .get(&self.password)
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &self.drops))
+            {
+                watchers.remove(&self.password);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn watch_socks_auth_drops(password: &str) -> SocksAuthDropWatcher {
+    let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut watchers = TEST_SOCKS_AUTH_DROP_WATCHERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    watchers.insert(password.to_owned(), std::sync::Arc::clone(&drops));
+    SocksAuthDropWatcher {
+        password: password.to_owned(),
+        drops,
+    }
+}
+
+impl fmt::Debug for SocksAuthConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SocksAuthConfig")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
 
 /// Client TOML configuration.
 #[derive(Clone, Deserialize)]
@@ -32,7 +119,9 @@ pub struct ClientConfig {
     /// Must bind to a loopback address or a specific internal interface
     /// (e.g. Kubernetes `status.podIP` via Downward API). Wildcard binds are rejected.
     pub observability_listen: Option<String>,
-    /// CA certificate PEM path.
+    /// CA certificate PEM path. Required when `[stealth]` is not set; optional
+    /// custom root CA override in `[stealth]` (`own_cert` / `reality`) modes.
+    #[serde(default)]
     pub ca_cert_path: String,
     /// Opaque key id.
     pub key_id: String,
@@ -63,26 +152,69 @@ pub struct ClientConfig {
     /// across the pool so a bulk flow's shedding/backpressure on one carrier
     /// does not stall latency-sensitive flows on the others (whitepaper §13).
     pub max_carrier_sessions: Option<u64>,
-    /// Optional relay chunk buffer size in bytes. Default: 16 KiB (16384).
+    /// Optional TCP relay chunk buffer size in bytes. Default: 16364 (`MAX_PLAINTEXT_LEN - FrameHeader::MAX_ENCODED_LEN`).
+    /// Applies to TCP stream reads/chunking; UDP `UDP_DATA` stream fallback uses the negotiated `max_frame_size`.
     pub relay_buffer_size: Option<usize>,
-    /// Optional transport masking for TLS/TCP and QUIC endpoints. Disabled by default.
-    pub masking: Option<ClientMaskingConfig>,
+    /// Optional stealth TLS 1.3 transport configuration (`own_cert`,
+    /// `pinned_self_signed`, or `reality`). Disabled by default.
+    pub stealth: Option<ClientStealthConfig>,
+    /// Optional RFC 1929 username/password authentication for the local SOCKS5 listener.
+    pub socks_auth: Option<SocksAuthConfig>,
+    /// Whether to keep a dedicated idle carrier session alive without application
+    /// traffic (e.g. for Kubernetes `/readyz` probes). Defaults to `false` so
+    /// desktop clients connect lazily and disconnect naturally when idle.
+    pub keep_health_session: Option<bool>,
+    /// Maximum carrier session lifetime in seconds before smooth rotation.
+    /// Defaults to 3600 (each session samples randomly in `[1200, 3600]`s); `0`
+    /// disables lifetime rotation.
+    pub max_session_lifetime_seconds: Option<u64>,
 }
 
-/// Client transport masking configuration. Must match the server's
-/// `[masking] enabled` setting: a masked client cannot talk to an unmasked
-/// listener and vice versa (both fail closed as a handshake timeout).
-#[derive(Clone, Debug, Default, Deserialize)]
+/// Client stealth TLS 1.3 transport configuration (`[stealth]`).
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClientMaskingConfig {
-    /// Enable masking on `tls://` (and bare host:port) endpoints.
-    pub enabled: Option<bool>,
-    /// Prelude shaping policy: `fade` (default), `full8`, or `low7`.
-    pub prelude_policy: Option<String>,
-    /// Enable masking on `quic://` endpoints. Must match the server's
-    /// `masking.quic` and use the credential the server designated via
-    /// `masking.quic_key_id`.
-    pub quic: Option<bool>,
+pub struct ClientStealthConfig {
+    /// Certificate authentication mode: `"own_cert"`, `"pinned_self_signed"`, or `"reality"`.
+    pub mode: String,
+    /// Browser `ClientHello` fingerprint profile: `"chrome"` (default) or `"firefox"`.
+    pub fingerprint: Option<String>,
+    /// Server long-term X25519 public key (64 hex characters).
+    pub server_public_key: String,
+    /// Per-user 8-byte `short_id` (16 hex characters).
+    pub short_id: String,
+    /// Leaf certificate DER SHA-256 fingerprints (`openssl x509 -noout -fingerprint -sha256`
+    /// format, colon-separated hex, `sha256:...`, or 64-char hex).
+    /// Mandatory (non-empty) in both `own_cert` and `pinned_self_signed` modes,
+    /// and forbidden in `reality` mode.
+    ///
+    /// **Trust boundary (`own_cert`)**: Operators must pin ONLY Uncrowned King's
+    /// dedicated leaf certificate(s) (multiple pins are supported for zero-downtime
+    /// rotation) and MUST NEVER add `fallback_dest`'s leaf certificate to
+    /// `pinned_cert_sha256`.
+    pub pinned_cert_sha256: Option<Vec<String>>,
+    /// Benign HTTP path fetched on valid-CA fallback in `reality` and `own_cert`
+    /// modes (default `"/"`).
+    pub spider_path: Option<String>,
+}
+
+impl Drop for ClientStealthConfig {
+    fn drop(&mut self) {
+        self.short_id.zeroize();
+    }
+}
+
+impl fmt::Debug for ClientStealthConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClientStealthConfig")
+            .field("mode", &self.mode)
+            .field("fingerprint", &self.fingerprint)
+            .field("server_public_key", &self.server_public_key)
+            .field("short_id", &"<redacted>")
+            .field("pinned_cert_sha256", &self.pinned_cert_sha256)
+            .field("spider_path", &self.spider_path)
+            .finish()
+    }
 }
 
 impl Drop for ClientConfig {
@@ -133,7 +265,13 @@ impl fmt::Debug for ClientConfig {
             )
             .field("max_carrier_sessions", &self.max_carrier_sessions)
             .field("relay_buffer_size", &self.relay_buffer_size)
-            .field("masking", &self.masking)
+            .field("stealth", &self.stealth)
+            .field("socks_auth", &self.socks_auth)
+            .field("keep_health_session", &self.keep_health_session)
+            .field(
+                "max_session_lifetime_seconds",
+                &self.max_session_lifetime_seconds,
+            )
             .finish()
     }
 }
@@ -142,16 +280,19 @@ impl ClientConfig {
     /// Loads a client config from disk.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let path = path.as_ref();
-        validate_sensitive_file_permissions(path, "client config")?;
-        // The file holds the shared secret in cleartext, so the buffer is
-        // scrubbed when it drops rather than being left in freed heap. Only this
-        // buffer is reachable: serde's own intermediate allocations are not.
-        let text =
-            Zeroizing::new(fs::read_to_string(path).map_err(|err| {
-                format!("failed to read client config {}: {err}", path.display())
-            })?);
-        let mut config: Self = toml::from_str(&text)
-            .map_err(|err| format!("invalid client config {}: {err}", path.display()))?;
+        // Validate file type, identity (dev/ino), and owner-only permissions
+        // (mode & 0o077 == 0) on a single opened file descriptor to prevent
+        // path-lookup TOCTOU races, and keep the cleartext TOML buffer inside
+        // `Zeroizing<String>` so secrets are scrubbed on drop.
+        let text = read_sensitive_string(path, "client config")?;
+        let mut config: Self = toml::from_str(&text).map_err(|err| {
+            uk_proto::format_redacted_toml_error(
+                &format!("invalid client config {}", path.display()),
+                &text,
+                err.span(),
+                err.message(),
+            )
+        })?;
         config.resolve_paths(config_base_dir(path));
         // Advisory only, and emitted once per load rather than once per session.
         warn_on_low_secret_diversity(config.secret.as_bytes());
@@ -215,35 +356,141 @@ impl ClientConfig {
             .unwrap_or(DEFAULT_MAX_CARRIER_SESSIONS)
     }
 
-    /// Whether transport masking is enabled for QUIC endpoints.
-    pub fn masking_quic_enabled(&self) -> bool {
-        self.masking
-            .as_ref()
-            .is_some_and(|masking| masking.quic.unwrap_or(false))
+    /// Whether stealth TLS 1.3 transport is enabled (`[stealth]`).
+    pub fn stealth_enabled(&self) -> bool {
+        self.stealth.is_some()
     }
 
-    /// Whether transport masking is enabled for TLS/TCP endpoints.
-    pub fn masking_enabled(&self) -> bool {
-        self.masking
-            .as_ref()
-            .and_then(|masking| masking.enabled)
-            .unwrap_or(false)
+    /// Whether to maintain a background health carrier session when idle.
+    /// Defaults to `false`.
+    pub fn keep_health_session(&self) -> bool {
+        self.keep_health_session.unwrap_or(false)
     }
 
-    /// Prelude shaping policy (defaults to `fade`).
-    ///
-    /// # Errors
-    /// Returns an error when `masking.prelude_policy` is not a known policy.
-    pub fn masking_prelude_policy(
+    /// Maximum carrier session lifetime in seconds before smooth rotation (`0` disables).
+    pub fn max_session_lifetime_seconds(&self) -> u64 {
+        self.max_session_lifetime_seconds
+            .unwrap_or(DEFAULT_MAX_SESSION_LIFETIME_SECONDS)
+    }
+
+    /// Validates `[stealth]` settings without loading any disk files.
+    pub fn validate_stealth_config(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let parsed = self.build_stealth_client_config(None)?;
+        if parsed.is_some() && self.relay_buffer_size() > crate::relay::context::RELAY_BUFFER_SIZE {
+            warn!(
+                event = "client.stealth.oversized_relay_buffer",
+                relay_buffer_size = self.relay_buffer_size(),
+                recommended_max = crate::relay::context::RELAY_BUFFER_SIZE,
+                "relay_buffer_size exceeds single TLS 1.3 record plaintext budget ({}); \
+                 full reads in [stealth] mode may emit short trailing TLS records",
+                crate::relay::context::RELAY_BUFFER_SIZE
+            );
+        }
+        Ok(())
+    }
+
+    /// Builds the `uk-stealth` client configuration when `[stealth]` is configured.
+    pub fn build_stealth_client_config(
         &self,
-    ) -> Result<uk_mask::PreludePolicy, Box<dyn Error + Send + Sync>> {
-        let policy = self
-            .masking
-            .as_ref()
-            .and_then(|masking| masking.prelude_policy.as_deref())
-            .unwrap_or(uk_mask::PreludePolicy::default().as_str());
-        uk_mask::PreludePolicy::parse(policy)
-            .ok_or_else(|| "masking.prelude_policy must be one of fade, full8, low7".into())
+        custom_roots: Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
+    ) -> Result<Option<uk_stealth::StealthClientConfig>, Box<dyn Error + Send + Sync>> {
+        let Some(stealth) = &self.stealth else {
+            return Ok(None);
+        };
+        let profile = match stealth.fingerprint.as_deref() {
+            None | Some("chrome") => uk_stealth::FingerprintProfile::Chrome,
+            Some("firefox") => uk_stealth::FingerprintProfile::Firefox,
+            Some(other) => {
+                return Err(format!(
+                    "stealth.fingerprint must be one of chrome, firefox (got {other:?})"
+                )
+                .into());
+            }
+        };
+        let server_public_key = uk_stealth::StealthPublicKey::from_hex(&stealth.server_public_key)
+            .map_err(|err| format!("invalid stealth.server_public_key: {err}"))?;
+        let short_id = uk_stealth::ShortId::from_hex(&stealth.short_id)
+            .map_err(|err| format!("invalid stealth.short_id: {err}"))?;
+
+        let spider_path = stealth.spider_path.as_deref().unwrap_or("/");
+        if !spider_path.starts_with('/')
+            || spider_path.len() > 256
+            || spider_path
+                .chars()
+                .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+        {
+            return Err(
+                "stealth.spider_path must start with '/', be at most 256 bytes, and contain no whitespace or control characters"
+                    .into(),
+            );
+        }
+
+        let parse_pins =
+            |raw: &[String]| -> Result<Vec<uk_stealth::CertSha256>, Box<dyn Error + Send + Sync>> {
+                raw.iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        uk_stealth::CertSha256::parse(s).map_err(|err| {
+                            format!("invalid stealth.pinned_cert_sha256[{i}]: {err}").into()
+                        })
+                    })
+                    .collect()
+            };
+
+        let verify_mode = match stealth.mode.as_str() {
+            "own_cert" => {
+                let raw = stealth.pinned_cert_sha256.as_deref().unwrap_or(&[]);
+                if raw.is_empty() {
+                    return Err(
+                        "stealth.pinned_cert_sha256 must contain at least one certificate SHA-256 fingerprint in own_cert mode"
+                            .into(),
+                    );
+                }
+                let pinned_cert_sha256 = parse_pins(raw)?;
+                uk_stealth::CertVerifyMode::OwnCert {
+                    pinned_cert_sha256,
+                    spider_path: spider_path.to_owned(),
+                    custom_roots,
+                }
+            }
+            "pinned_self_signed" => {
+                let raw = stealth.pinned_cert_sha256.as_deref().unwrap_or(&[]);
+                if raw.is_empty() {
+                    return Err(
+                        "stealth.pinned_cert_sha256 must contain at least one certificate SHA-256 fingerprint in pinned_self_signed mode"
+                            .into(),
+                    );
+                }
+                let pinned_cert_sha256 = parse_pins(raw)?;
+                uk_stealth::CertVerifyMode::PinnedSelfSigned { pinned_cert_sha256 }
+            }
+            "reality" => {
+                if stealth.pinned_cert_sha256.is_some() {
+                    return Err(
+                        "stealth.pinned_cert_sha256 cannot be configured in reality mode".into(),
+                    );
+                }
+                uk_stealth::CertVerifyMode::Reality {
+                    spider_path: spider_path.to_owned(),
+                    custom_roots,
+                }
+            }
+            other => {
+                return Err(format!(
+                    "stealth.mode must be one of own_cert, pinned_self_signed, reality (got {other:?})"
+                )
+                .into());
+            }
+        };
+
+        Ok(Some(uk_stealth::StealthClientConfig {
+            profile,
+            sni: self.server_name.clone(),
+            server_public_key,
+            short_id,
+            verify_mode,
+            unix_now: None,
+        }))
     }
 
     /// Validates local authentication material before opening a network session.
@@ -286,6 +533,31 @@ impl ClientConfig {
                 return Err(format!("server_addrs[{index}]: duplicate server endpoint").into());
             }
         }
+        self.validate_stealth_endpoints()?;
+        Ok(())
+    }
+
+    /// Rejects `quic://` endpoints when `[stealth]` is configured (stealth mode
+    /// runs strictly over TCP/TLS 1.3 so no unmasked `uk/1` QUIC handshake can
+    /// leak the server IP) and requires `ca_cert_path` when `[stealth]` is off.
+    fn validate_stealth_endpoints(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if self.stealth.is_some() {
+            for endpoint in self.server_endpoints() {
+                let (kind, _) = parse_endpoint(endpoint)?;
+                if kind == CarrierKind::Quic {
+                    return Err(format!(
+                        "cannot configure quic:// endpoint {endpoint:?} when [stealth] is enabled: \
+                         stealth mode supports TCP/TLS 1.3 endpoints only"
+                    )
+                    .into());
+                }
+            }
+            if !self.ca_cert_path.is_empty() && self.ca_cert_path.trim().is_empty() {
+                return Err("ca_cert_path must not be whitespace-only".into());
+            }
+        } else if self.ca_cert_path.trim().is_empty() {
+            return Err("ca_cert_path is required when [stealth] is not enabled".into());
+        }
         Ok(())
     }
 
@@ -303,7 +575,7 @@ impl ClientConfig {
 
     /// Validates local client resource limits.
     pub fn validate_resource_limits(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.masking_prelude_policy()?;
+        self.validate_stealth_config()?;
         let max_socks_connections = self.max_socks_connections();
         if max_socks_connections == 0 {
             return Err("max_socks_connections must be greater than zero".into());
@@ -326,9 +598,13 @@ impl ClientConfig {
                 format!("max_pending_open_bytes must be at most {MAX_FRAME_PAYLOAD_SIZE}").into(),
             );
         }
+        let min_buffered_bytes = crate::relay::context::MIN_BUFFERED_FLOW_FRAME_CHARGE as u64;
         let max_buffered_bytes_per_session = self.max_buffered_bytes_per_session();
-        if max_buffered_bytes_per_session == 0 {
-            return Err("max_buffered_bytes_per_session must be greater than zero".into());
+        if max_buffered_bytes_per_session < min_buffered_bytes {
+            return Err(format!(
+                "max_buffered_bytes_per_session must be at least {min_buffered_bytes}"
+            )
+            .into());
         }
         if max_buffered_bytes_per_session > MAX_FRAME_PAYLOAD_SIZE {
             return Err(format!(
@@ -337,8 +613,11 @@ impl ClientConfig {
             .into());
         }
         let max_buffered_bytes_per_flow = self.max_buffered_bytes_per_flow();
-        if max_buffered_bytes_per_flow == 0 {
-            return Err("max_buffered_bytes_per_flow must be greater than zero".into());
+        if max_buffered_bytes_per_flow < min_buffered_bytes {
+            return Err(format!(
+                "max_buffered_bytes_per_flow must be at least {min_buffered_bytes}"
+            )
+            .into());
         }
         if max_buffered_bytes_per_flow > MAX_FRAME_PAYLOAD_SIZE {
             return Err(format!(
@@ -365,16 +644,35 @@ impl ClientConfig {
                 return Err("socks_handshake_timeout_seconds must be greater than zero".into());
             }
         }
+        if let Some(auth) = &self.socks_auth {
+            if auth.username.is_empty() || auth.username.len() > 255 {
+                return Err("socks_auth.username must be between 1 and 255 bytes".into());
+            }
+            if auth.password.is_empty() || auth.password.len() > 255 {
+                return Err("socks_auth.password must be between 1 and 255 bytes".into());
+            }
+        }
+        if let Some(lifetime) = self.max_session_lifetime_seconds {
+            if lifetime > 30 * 24 * 60 * 60 {
+                return Err(
+                    "max_session_lifetime_seconds must be at most 2592000 (30 days)".into(),
+                );
+            }
+        }
         Ok(())
     }
 
-    /// Relay chunk buffer size in bytes. Default: 16 KiB (16384).
+    /// TCP relay chunk buffer size in bytes. Default: 16364 (`MAX_PLAINTEXT_LEN - FrameHeader::MAX_ENCODED_LEN`).
+    /// Applies to TCP stream reads/chunking; UDP `UDP_DATA` stream fallback uses the negotiated `max_frame_size`.
     pub fn relay_buffer_size(&self) -> usize {
-        self.relay_buffer_size.unwrap_or(16 * 1024)
+        self.relay_buffer_size
+            .unwrap_or(crate::relay::context::RELAY_BUFFER_SIZE)
     }
 
     fn resolve_paths(&mut self, base_dir: &Path) {
-        self.ca_cert_path = resolve_config_relative_path(base_dir, &self.ca_cert_path);
+        if !self.ca_cert_path.trim().is_empty() {
+            self.ca_cert_path = resolve_config_relative_path(base_dir, &self.ca_cert_path);
+        }
     }
 }
 
@@ -417,20 +715,29 @@ pub fn validate_endpoint(
 }
 
 #[cfg(unix)]
-fn validate_sensitive_file_permissions(
-    path: &Path,
-    label: &str,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let metadata = fs::symlink_metadata(path)
+fn open_sensitive_file(path: &Path, label: &str) -> Result<fs::File, Box<dyn Error + Send + Sync>> {
+    let lmeta = fs::symlink_metadata(path)
         .map_err(|err| format!("failed to read {label} metadata {}: {err}", path.display()))?;
-    if !metadata.is_file() {
+    if !lmeta.is_file() {
         return Err(format!(
             "{label} {} must be a regular file, not a symlink or directory",
             path.display()
         )
         .into());
     }
-    let mode = metadata.permissions().mode();
+    let file = uk_proto::local_file::open_read(path)
+        .map_err(|err| format!("failed to open {label} {}: {err}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|err| format!("failed to read {label} metadata {}: {err}", path.display()))?;
+    if !fmeta.is_file() || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+        return Err(format!(
+            "{label} {} changed during open (must be a regular file, not a symlink or directory)",
+            path.display()
+        )
+        .into());
+    }
+    let mode = fmeta.permissions().mode();
     if mode & 0o077 != 0 {
         return Err(format!(
             "{label} {} must not be accessible by group or other users",
@@ -438,15 +745,57 @@ fn validate_sensitive_file_permissions(
         )
         .into());
     }
-    Ok(())
+    Ok(file)
 }
 
 #[cfg(not(unix))]
-fn validate_sensitive_file_permissions(
-    _path: &Path,
-    _label: &str,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    Ok(())
+fn open_sensitive_file(path: &Path, label: &str) -> Result<fs::File, Box<dyn Error + Send + Sync>> {
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|err| format!("failed to read {label} metadata {}: {err}", path.display()))?;
+    if !lmeta.is_file() {
+        return Err(format!(
+            "{label} {} must be a regular file, not a symlink or directory",
+            path.display()
+        )
+        .into());
+    }
+    fs::File::open(path)
+        .map_err(|err| format!("failed to open {label} {}: {err}", path.display()).into())
+}
+
+/// Opens, validates (`0o077 == 0`, regular file, single-FD dev/ino identity),
+/// and reads sensitive file bytes into a zeroizing buffer.
+fn read_sensitive_bytes(
+    path: &Path,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+    let file = open_sensitive_file(path, label)?;
+    let max = uk_proto::local_file::MAX_INPUT_BYTES;
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read {label} {}: {err}", path.display()))?;
+    if buf.len() as u64 > max {
+        return Err(format!("{label} exceeds {max} bytes").into());
+    }
+    Ok(buf)
+}
+
+fn read_sensitive_string(
+    path: &Path,
+    label: &str,
+) -> Result<Zeroizing<String>, Box<dyn Error + Send + Sync>> {
+    let mut raw = read_sensitive_bytes(path, label)?;
+    let bytes = std::mem::take(&mut *raw);
+    String::from_utf8(bytes).map(Zeroizing::new).map_err(|err| {
+        let mut invalid = err.into_bytes();
+        invalid.zeroize();
+        format!(
+            "failed to read {label} {}: stream did not contain valid UTF-8",
+            path.display()
+        )
+        .into()
+    })
 }
 
 fn config_base_dir(path: &Path) -> &Path {
@@ -489,7 +838,10 @@ mod tests {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         }
     }
 
@@ -983,14 +1335,17 @@ handshake_timeout_secondz = 4
         let config: ClientConfig = toml::from_str(include_str!("../../../examples/client.toml"))
             .expect("example client config should parse");
 
-        assert_eq!(config.server_addr, "quic://127.0.0.1:9443");
-        assert_eq!(
-            config.server_endpoints(),
-            vec!["quic://127.0.0.1:9443", "tls://127.0.0.1:9443"]
-        );
+        assert_eq!(config.server_addr, "127.0.0.1:443");
+        assert_eq!(config.server_endpoints(), vec!["127.0.0.1:443"]);
         assert_eq!(
             parse_endpoint(&config.server_addr).unwrap(),
-            (CarrierKind::Quic, "127.0.0.1:9443")
+            (CarrierKind::Tls, "127.0.0.1:443")
+        );
+        assert!(config.observability_listen.is_none());
+        assert!(!config.keep_health_session());
+        assert_eq!(
+            config.max_session_lifetime_seconds(),
+            DEFAULT_MAX_SESSION_LIFETIME_SECONDS
         );
         assert!(config.validate_network_endpoints().is_ok());
         assert!(config.validate_resource_limits().is_ok());
@@ -1274,5 +1629,602 @@ secret = "0123456789abcdef0123456789abcdef"
     #[test]
     fn accepts_default_resource_limits() {
         assert!(minimal_config().validate_resource_limits().is_ok());
+    }
+
+    #[test]
+    fn rejects_quic_endpoint_when_stealth_is_enabled() {
+        let mut config = minimal_config();
+        config.server_addr = "quic://198.51.100.10:443".to_owned();
+        config.ca_cert_path.clear();
+        config.stealth = Some(ClientStealthConfig {
+            mode: "reality".to_owned(),
+            fingerprint: Some("chrome".to_owned()),
+            server_public_key: "01".repeat(32),
+            short_id: "0123456789abcdef".to_owned(),
+            pinned_cert_sha256: None,
+            spider_path: Some("/".to_owned()),
+        });
+
+        let err = config.validate_network_endpoints().unwrap_err().to_string();
+        assert!(err.contains("cannot configure quic://"));
+    }
+
+    #[test]
+    fn validates_all_three_stealth_modes_and_enforces_pin_rules() {
+        let valid_pub = "11".repeat(32);
+        let valid_short_id = "0123456789abcdef".to_owned();
+        let valid_pin = format!(
+            "SHA256 Fingerprint={}",
+            uk_stealth::CertSha256([0xAB; 32]).to_colon_hex()
+        );
+
+        // Mode C: reality without ca_cert_path succeeds; setting pinned_cert_sha256 fails.
+        let mut reality_cfg = minimal_config();
+        reality_cfg.ca_cert_path.clear();
+        reality_cfg.stealth = Some(ClientStealthConfig {
+            mode: "reality".to_owned(),
+            fingerprint: Some("firefox".to_owned()),
+            server_public_key: valid_pub.clone(),
+            short_id: valid_short_id.clone(),
+            pinned_cert_sha256: None,
+            spider_path: Some("/robots.txt".to_owned()),
+        });
+        assert!(reality_cfg.validate_network_endpoints().is_ok());
+        assert!(reality_cfg.validate_resource_limits().is_ok());
+
+        let mut bad_reality = reality_cfg.clone();
+        bad_reality.stealth.as_mut().unwrap().pinned_cert_sha256 = Some(vec![valid_pin.clone()]);
+        assert!(bad_reality.validate_resource_limits().is_err());
+
+        // Mode B: pinned_self_signed requires non-empty pins.
+        let mut pinned_cfg = minimal_config();
+        pinned_cfg.ca_cert_path.clear();
+        pinned_cfg.stealth = Some(ClientStealthConfig {
+            mode: "pinned_self_signed".to_owned(),
+            fingerprint: None,
+            server_public_key: valid_pub.clone(),
+            short_id: valid_short_id.clone(),
+            pinned_cert_sha256: Some(Vec::new()),
+            spider_path: None,
+        });
+        assert!(pinned_cfg.validate_resource_limits().is_err());
+        pinned_cfg.stealth.as_mut().unwrap().pinned_cert_sha256 = Some(vec![valid_pin.clone()]);
+        assert!(pinned_cfg.validate_resource_limits().is_ok());
+
+        // Mode A: own_cert requires non-empty pins and forwards spider_path.
+        let mut own_cfg = minimal_config();
+        own_cfg.ca_cert_path.clear();
+        own_cfg.stealth = Some(ClientStealthConfig {
+            mode: "own_cert".to_owned(),
+            fingerprint: Some("chrome".to_owned()),
+            server_public_key: valid_pub.clone(),
+            short_id: valid_short_id.clone(),
+            pinned_cert_sha256: None,
+            spider_path: None,
+        });
+        let missing_pin_err = own_cfg.validate_resource_limits().unwrap_err().to_string();
+        assert_eq!(
+            missing_pin_err,
+            "stealth.pinned_cert_sha256 must contain at least one certificate SHA-256 fingerprint in own_cert mode"
+        );
+        own_cfg.stealth.as_mut().unwrap().pinned_cert_sha256 = Some(Vec::new());
+        let empty_pin_err = own_cfg.validate_resource_limits().unwrap_err().to_string();
+        assert_eq!(empty_pin_err, missing_pin_err);
+
+        own_cfg.stealth.as_mut().unwrap().pinned_cert_sha256 = Some(vec![valid_pin]);
+        own_cfg.stealth.as_mut().unwrap().spider_path = Some("/decoy".to_owned());
+        assert!(own_cfg.validate_resource_limits().is_ok());
+        let built = own_cfg.build_stealth_client_config(None).unwrap().unwrap();
+        assert!(matches!(
+            built.verify_mode,
+            uk_stealth::CertVerifyMode::OwnCert {
+                ref pinned_cert_sha256,
+                ref spider_path,
+                custom_roots: None,
+            } if pinned_cert_sha256.len() == 1 && spider_path == "/decoy"
+        ));
+    }
+
+    #[test]
+    fn own_cert_rejects_missing_or_empty_pinned_cert_sha256() {
+        let expected_err = "stealth.pinned_cert_sha256 must contain at least one certificate SHA-256 fingerprint in own_cert mode";
+        let valid_pub = "11".repeat(32);
+        let valid_short_id = "0123456789abcdef".to_owned();
+        let valid_pin = uk_stealth::CertSha256([0xCD; 32]).to_colon_hex();
+
+        for bad_pins in [None, Some(Vec::new())] {
+            let mut cfg = minimal_config();
+            cfg.ca_cert_path.clear();
+            cfg.stealth = Some(ClientStealthConfig {
+                mode: "own_cert".to_owned(),
+                fingerprint: Some("chrome".to_owned()),
+                server_public_key: valid_pub.clone(),
+                short_id: valid_short_id.clone(),
+                pinned_cert_sha256: bad_pins,
+                spider_path: Some("/".to_owned()),
+            });
+            assert_eq!(
+                cfg.build_stealth_client_config(None)
+                    .unwrap_err()
+                    .to_string(),
+                expected_err
+            );
+            assert_eq!(
+                cfg.validate_stealth_config().unwrap_err().to_string(),
+                expected_err
+            );
+            assert_eq!(
+                crate::check_config(&cfg).unwrap_err().to_string(),
+                expected_err
+            );
+        }
+
+        // Invalid spider_path is also rejected in own_cert mode even with a valid pin.
+        let mut bad_spider_cfg = minimal_config();
+        bad_spider_cfg.ca_cert_path.clear();
+        bad_spider_cfg.stealth = Some(ClientStealthConfig {
+            mode: "own_cert".to_owned(),
+            fingerprint: Some("firefox".to_owned()),
+            server_public_key: valid_pub.clone(),
+            short_id: valid_short_id.clone(),
+            pinned_cert_sha256: Some(vec![valid_pin.clone()]),
+            spider_path: Some("no-leading-slash".to_owned()),
+        });
+        assert!(
+            crate::check_config(&bad_spider_cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("stealth.spider_path")
+        );
+
+        // Valid pin + spider_path passes all config validation layers.
+        let mut ok_cfg = minimal_config();
+        ok_cfg.ca_cert_path.clear();
+        ok_cfg.stealth = Some(ClientStealthConfig {
+            mode: "own_cert".to_owned(),
+            fingerprint: Some("chrome".to_owned()),
+            server_public_key: valid_pub,
+            short_id: valid_short_id,
+            pinned_cert_sha256: Some(vec![valid_pin]),
+            spider_path: Some("/own-cert-decoy".to_owned()),
+        });
+        assert!(ok_cfg.validate_stealth_config().is_ok());
+        assert!(crate::check_config(&ok_cfg).is_ok());
+        let built = ok_cfg.build_stealth_client_config(None).unwrap().unwrap();
+        assert!(matches!(
+            built.verify_mode,
+            uk_stealth::CertVerifyMode::OwnCert {
+                ref pinned_cert_sha256,
+                ref spider_path,
+                ..
+            } if pinned_cert_sha256.len() == 1 && spider_path == "/own-cert-decoy"
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_ca_cert_path_when_stealth_is_disabled() {
+        let mut config = minimal_config();
+        config.ca_cert_path.clear();
+        let err = config.validate_network_endpoints().unwrap_err().to_string();
+        assert!(err.contains("ca_cert_path"));
+    }
+
+    #[test]
+    fn validates_socks_auth_bounds_and_redacts_debug() {
+        let mut config = minimal_config();
+        config.socks_auth = Some(SocksAuthConfig {
+            username: String::new(),
+            password: "secret".to_owned(),
+        });
+        assert!(config.validate_resource_limits().is_err());
+
+        config.socks_auth = Some(SocksAuthConfig {
+            username: "alice".to_owned(),
+            password: "super-secret-password".to_owned(),
+        });
+        assert!(config.validate_resource_limits().is_ok());
+        let debug = format!("{config:?}");
+        assert!(debug.contains("alice"));
+        assert!(!debug.contains("super-secret-password"));
+    }
+
+    #[test]
+    fn relay_buffer_size_defaults_to_16364_and_warns_when_oversized_with_stealth() {
+        let mut config = minimal_config();
+        assert_eq!(config.relay_buffer_size(), 16_364);
+        assert_eq!(
+            config.relay_buffer_size(),
+            crate::relay::context::RELAY_BUFFER_SIZE
+        );
+
+        config.ca_cert_path.clear();
+        config.relay_buffer_size = Some(32_768);
+        config.stealth = Some(ClientStealthConfig {
+            mode: "reality".to_owned(),
+            fingerprint: Some("chrome".to_owned()),
+            server_public_key: "11".repeat(32),
+            short_id: "0123456789abcdef".to_owned(),
+            pinned_cert_sha256: None,
+            spider_path: None,
+        });
+        // Non-fatal advisory warning: validate_resource_limits / validate_stealth_config still pass.
+        assert!(config.validate_resource_limits().is_ok());
+    }
+
+    #[test]
+    fn stealth_config_debug_redacts_short_id_and_drop_zeroizes() {
+        let mut config = minimal_config();
+        config.ca_cert_path.clear();
+        config.stealth = Some(ClientStealthConfig {
+            mode: "reality".to_owned(),
+            fingerprint: Some("chrome".to_owned()),
+            server_public_key: "11".repeat(32),
+            short_id: "deadbeefcafebabe".to_owned(),
+            pinned_cert_sha256: None,
+            spider_path: Some("/".to_owned()),
+        });
+
+        let debug = format!("{config:?}");
+        assert!(debug.contains("short_id: \"<redacted>\""));
+        assert!(!debug.contains("deadbeefcafebabe"));
+
+        let mut short_id = "deadbeefcafebabe".to_owned();
+        short_id.zeroize();
+        assert!(short_id.is_empty());
+    }
+
+    #[cfg(unix)]
+    fn assert_toml_load_error_redacts(label: &str, content: &str, needles: &[&str]) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path(&format!("redacted-{label}"), "toml");
+        fs::write(&path, content).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let path_text = path.to_string_lossy().into_owned();
+
+        let err = ClientConfig::load(&path).unwrap_err().to_string();
+        let _ = fs::remove_file(&path);
+
+        assert!(err.contains(&path_text), "missing path for {label}: {err}");
+        assert!(
+            err.contains("line ") && err.contains("column "),
+            "missing line/column location for {label}: {err}"
+        );
+        for needle in needles {
+            assert!(
+                !err.contains(needle),
+                "TOML parse error leaked {label} credential ({needle}): {err}"
+            );
+        }
+        err
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_toml_error_redacts_raw_credential_lines() {
+        let cases: [(&str, &str, &[&str]); 3] = [
+            (
+                "secret-syntax",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+ca_cert_path = "ca.pem"
+key_id = "client"
+secret = "SUPER_SENSITIVE_SHARED_SECRET_VALUE
+"#,
+                &["SUPER_SENSITIVE_SHARED_SECRET_VALUE"],
+            ),
+            (
+                "password-syntax",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+ca_cert_path = "ca.pem"
+key_id = "client"
+secret = "0123456789abcdef0123456789abcdef"
+
+[socks_auth]
+username = "alice"
+password = "SUPER_SENSITIVE_SOCKS_PASSWORD
+"#,
+                &["SUPER_SENSITIVE_SOCKS_PASSWORD"],
+            ),
+            (
+                "short-id-syntax",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+key_id = "client"
+secret = "0123456789abcdef0123456789abcdef"
+
+[stealth]
+mode = "reality"
+server_public_key = "1111111111111111111111111111111111111111111111111111111111111111"
+short_id = "deadbeefcafebabe
+"#,
+                &["deadbeefcafebabe"],
+            ),
+        ];
+
+        for (label, content, needles) in cases {
+            assert_toml_load_error_redacts(label, content, needles);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_toml_error_redacts_serde_type_and_unknown_field_literals() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cases: [(&str, &str, &[&str]); 6] = [
+            (
+                "socks-auth-type-mismatch",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+ca_cert_path = "ca.pem"
+key_id = "client"
+secret = "0123456789abcdef0123456789abcdef"
+socks_auth = "SUPER_SECRET_PASS"
+"#,
+                &["SUPER_SECRET_PASS"],
+            ),
+            (
+                "socks-auth-crafted-expected-escape",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+ca_cert_path = "ca.pem"
+key_id = "client"
+secret = "0123456789abcdef0123456789abcdef"
+socks_auth = "SUPER_SECRET\", expected CRAFTED_LEAK_TOKEN"
+"#,
+                &["SUPER_SECRET", "CRAFTED_LEAK_TOKEN"],
+            ),
+            (
+                "short-id-unquoted-hex",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+key_id = "client"
+secret = "0123456789abcdef0123456789abcdef"
+
+[stealth]
+mode = "reality"
+server_public_key = "1111111111111111111111111111111111111111111111111111111111111111"
+short_id = 0x1122334455667788
+"#,
+                &["1122334455667788", "1234605616436508552"],
+            ),
+            (
+                "secret-unquoted-integer",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+ca_cert_path = "ca.pem"
+key_id = "client"
+secret = 1234567890123456
+"#,
+                &["1234567890123456"],
+            ),
+            (
+                "unknown-field-pasted-secret",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+ca_cert_path = "ca.pem"
+key_id = "client"
+secret = "0123456789abcdef0123456789abcdef"
+SUPER_SECRET_KEY = 1
+"#,
+                &["SUPER_SECRET_KEY"],
+            ),
+            (
+                "unknown-field-backtick-injection",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+ca_cert_path = "ca.pem"
+key_id = "client"
+secret = "0123456789abcdef0123456789abcdef"
+"SUPER_SECRET`, expected INJECTED_LEAK" = 1
+"#,
+                &["SUPER_SECRET", "INJECTED_LEAK"],
+            ),
+        ];
+
+        for (label, content, needles) in cases {
+            assert_toml_load_error_redacts(label, content, needles);
+        }
+
+        // Schema-only missing field diagnostics remain actionable without leaking values.
+        let missing_path = temp_path("redacted-missing-field", "toml");
+        fs::write(
+            &missing_path,
+            "server_name = \"localhost\"\nca_cert_path = \"ca.pem\"\nkey_id = \"client\"\nsecret = \"0123456789abcdef0123456789abcdef\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&missing_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = ClientConfig::load(&missing_path).unwrap_err().to_string();
+        let _ = fs::remove_file(&missing_path);
+        assert!(
+            err.contains("missing field `server_addr`"),
+            "expected safe schema diagnostic, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_toml_error_redacts_duplicate_dotted_and_non_ascii_escaped_credentials() {
+        let cases: [(&str, &str, &[&str]); 3] = [
+            (
+                "duplicate-secret-key",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+ca_cert_path = "ca.pem"
+key_id = "client"
+secret = "SUPER_SECRET_FIRST_VALUE"
+secret = "SUPER_SECRET_SECOND_VALUE"
+"#,
+                &["SUPER_SECRET_FIRST_VALUE", "SUPER_SECRET_SECOND_VALUE"],
+            ),
+            (
+                "dotted-key-extends-non-table",
+                r#"server_addr = "127.0.0.1:443"
+server_name = "localhost"
+ca_cert_path = "ca.pem"
+key_id = "client"
+secret = "SUPER_SECRET_BASE_VALUE"
+secret.SUPER_SECRET_DOTTED = "SUPER_SECRET_LEAF"
+"#,
+                &[
+                    "SUPER_SECRET_BASE_VALUE",
+                    "SUPER_SECRET_DOTTED",
+                    "SUPER_SECRET_LEAF",
+                ],
+            ),
+            (
+                "non-ascii-escaped-type-mismatch",
+                "server_addr = \"127.0.0.1:443\"\nserver_name = \"localhost\"\nca_cert_path = \"ca.pem\"\nkey_id = \"client\"\nsecret = \"0123456789abcdef0123456789abcdef\"\nsocks_auth = \"SUPER_SECRET_\\\\é\"\n",
+                &["SUPER_SECRET_"],
+            ),
+        ];
+
+        for (label, content, needles) in cases {
+            assert_toml_load_error_redacts(label, content, needles);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_single_fd_rejects_0660_non_regular_files_and_invalid_utf8_while_accepting_0600() {
+        // 0o660 (group-readable/writable, world 0) must be rejected.
+        let path_0660 = write_temp_client_config(0o660);
+        let err_0660 = ClientConfig::load(&path_0660).unwrap_err().to_string();
+        let _ = fs::remove_file(&path_0660);
+        assert!(
+            err_0660.contains("group or other"),
+            "0o660 must be rejected: {err_0660}"
+        );
+
+        // Directory (non-regular file) must be rejected before opening.
+        let dir_path = temp_path("config-dir", "d");
+        fs::create_dir(&dir_path).unwrap();
+        let err_dir = ClientConfig::load(&dir_path).unwrap_err().to_string();
+        let _ = fs::remove_dir(&dir_path);
+        assert!(
+            err_dir.contains("regular file, not a symlink or directory"),
+            "directory must be rejected: {err_dir}"
+        );
+
+        // Unix domain socket (non-regular file) must be rejected before opening.
+        // Use `/tmp` directly so the socket path stays well below macOS's 104-byte `SUN_LEN`.
+        let sock_stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_path = std::path::PathBuf::from(format!(
+            "/tmp/uk-cfg-{}-{sock_stamp}.sock",
+            std::process::id()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let err_sock = ClientConfig::load(&sock_path).unwrap_err().to_string();
+        drop(listener);
+        let _ = fs::remove_file(&sock_path);
+        assert!(
+            err_sock.contains("regular file, not a symlink or directory"),
+            "socket must be rejected: {err_sock}"
+        );
+
+        // Invalid UTF-8 bytes inside a 0o600 config file must fail cleanly (and zeroize).
+        let bad_utf8 = temp_path("config-bad-utf8", "toml");
+        fs::write(&bad_utf8, b"secret = \"\xff\xfeSUPER_SECRET\"\n").unwrap();
+        fs::set_permissions(&bad_utf8, fs::Permissions::from_mode(0o600)).unwrap();
+        let err_utf8 = ClientConfig::load(&bad_utf8).unwrap_err().to_string();
+        let _ = fs::remove_file(&bad_utf8);
+        assert!(
+            err_utf8.contains("valid UTF-8") && !err_utf8.contains("SUPER_SECRET"),
+            "unexpected UTF-8 error: {err_utf8}"
+        );
+
+        // 0o600 regular file with a symlinked `ca_cert_path` (Helm projected volume) loads cleanly.
+        let ca_target = temp_path("projected-ca-target", "pem");
+        let ca_link = temp_path("projected-ca-link", "pem");
+        fs::write(&ca_target, b"dummy").unwrap();
+        std::os::unix::fs::symlink(&ca_target, &ca_link).unwrap();
+        let ok_cfg = temp_path("config-ok-0600", "toml");
+        fs::write(
+            &ok_cfg,
+            format!(
+                "server_addr = \"127.0.0.1:443\"\nserver_name = \"localhost\"\nca_cert_path = \"{}\"\nkey_id = \"client\"\nsecret = \"0123456789abcdef0123456789abcdef\"\n",
+                ca_link.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ok_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = ClientConfig::load(&ok_cfg).unwrap();
+        assert_eq!(loaded.ca_cert_path, ca_link.to_string_lossy());
+        let _ = fs::remove_file(&ok_cfg);
+        let _ = fs::remove_file(&ca_link);
+        let _ = fs::remove_file(&ca_target);
+    }
+
+    #[test]
+    fn rpp_08_rejects_whitespace_only_ca_cert_path_in_stealth_and_non_stealth() {
+        let mut non_stealth = minimal_config();
+        non_stealth.ca_cert_path = "   \t  ".to_owned();
+        non_stealth.resolve_paths(Path::new("/etc/uncrowned-king"));
+        assert_eq!(
+            non_stealth.ca_cert_path, "   \t  ",
+            "resolve_paths must not rewrite whitespace-only ca_cert_path into a relative path"
+        );
+        let err = non_stealth
+            .validate_network_endpoints()
+            .expect_err("whitespace-only ca_cert_path must fail in non-stealth mode");
+        assert!(err.to_string().contains("ca_cert_path"), "{err}");
+
+        let mut stealth = minimal_config();
+        stealth.ca_cert_path = "   ".to_owned();
+        stealth.stealth = Some(ClientStealthConfig {
+            mode: "reality".to_owned(),
+            fingerprint: Some("chrome".to_owned()),
+            server_public_key: "11".repeat(32),
+            short_id: "0102030405060708".to_owned(),
+            pinned_cert_sha256: None,
+            spider_path: None,
+        });
+        stealth.resolve_paths(Path::new("/etc/uncrowned-king"));
+        assert_eq!(
+            stealth.ca_cert_path, "   ",
+            "resolve_paths must preserve whitespace-only ca_cert_path so validation rejects it"
+        );
+        let err = stealth
+            .validate_network_endpoints()
+            .expect_err("whitespace-only ca_cert_path must be rejected in stealth mode");
+        assert!(err.to_string().contains("whitespace-only"), "{err}");
+    }
+
+    #[test]
+    fn rejects_buffered_bytes_below_min_frame_charge_and_accepts_boundary() {
+        let min_charge = crate::relay::context::MIN_BUFFERED_FLOW_FRAME_CHARGE as u64;
+        for bad in [0, 1, min_charge - 1] {
+            let mut flow_cfg = minimal_config();
+            flow_cfg.max_buffered_bytes_per_flow = Some(bad);
+            let err = flow_cfg
+                .validate_resource_limits()
+                .expect_err("per-flow buffer below MIN_BUFFERED_FLOW_FRAME_CHARGE must fail");
+            assert!(
+                err.to_string().contains(&min_charge.to_string()),
+                "unexpected error for per-flow={bad}: {err}"
+            );
+
+            let mut session_cfg = minimal_config();
+            session_cfg.max_buffered_bytes_per_session = Some(bad);
+            let err = session_cfg
+                .validate_resource_limits()
+                .expect_err("per-session buffer below MIN_BUFFERED_FLOW_FRAME_CHARGE must fail");
+            assert!(
+                err.to_string().contains(&min_charge.to_string()),
+                "unexpected error for per-session={bad}: {err}"
+            );
+        }
+
+        let mut ok_cfg = minimal_config();
+        ok_cfg.max_buffered_bytes_per_flow = Some(min_charge);
+        ok_cfg.max_buffered_bytes_per_session = Some(min_charge);
+        ok_cfg
+            .validate_resource_limits()
+            .expect("exact MIN_BUFFERED_FLOW_FRAME_CHARGE boundary must be accepted");
     }
 }

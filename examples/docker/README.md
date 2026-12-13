@@ -1,9 +1,10 @@
 # Docker Example
 
 This example is the Docker-oriented counterpart to `examples/`. It uses
-container-routable listen addresses and mounts the whole configuration
-directory so the certificate, private key, policy, and shared secret are all
-present.
+container-routable listen addresses and mounts only the required files into
+each container (`server.toml`, `policy.toml`, `server-cert.pem`, and
+`server-key.pem` into the server; `client.toml` and `server-cert.pem` into the
+client) so the server private key is never exposed to the client container.
 
 ## 1. Generate a certificate
 
@@ -19,7 +20,7 @@ openssl req -x509 -newkey rsa:2048 -nodes \
   -addext "basicConstraints=critical,CA:FALSE" \
   -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
   -addext "extendedKeyUsage=serverAuth"
-chmod 600 server-key.pem server-cert.pem
+chmod 600 server-key.pem server-cert.pem server.toml client.toml policy.toml
 ```
 
 Replace the placeholder shared secret in `server.toml` and `client.toml` before
@@ -41,7 +42,7 @@ docker run --rm \
 or give the files to the image user:
 
 ```sh
-sudo chown -R 65532:65532 examples/docker
+sudo chown -R 65532:65532 .
 docker run --rm \
   -v "$PWD:/etc/uncrowned-king:ro" \
   -p 9443:9443/tcp -p 9443:9443/udp \
@@ -61,20 +62,27 @@ bridge address on Linux).
 ```sh
 docker run --rm \
   --user "$(id -u):$(id -g)" \
-  -v "$PWD:/etc/uncrowned-king:ro" \
+  -v "$PWD/client.toml:/etc/uncrowned-king/client.toml:ro" \
+  -v "$PWD/server-cert.pem:/etc/uncrowned-king/server-cert.pem:ro" \
   -p 127.0.0.1:1080:1080 \
-  uncrowned-king-client
+  uncrowned-king-client \
+  --config /etc/uncrowned-king/client.toml socks5 --listen 0.0.0.0:1080 --allow-non-loopback
 ```
 
-The image command binds `0.0.0.0:1080` inside the container and passes
-`--allow-non-loopback`; publishing only to `127.0.0.1` keeps the unauthenticated
-SOCKS listener off other host interfaces.
+The image defaults to `--listen 127.0.0.1:1080` for safety. Overriding the
+arguments to bind `0.0.0.0:1080` with `--allow-non-loopback` allows traffic
+forwarded via `-p 127.0.0.1:1080:1080` to reach the container while keeping
+the unauthenticated SOCKS listener off other host interfaces.
 
 ## 4. Compose
 
+From `examples/docker` (the directory entered in step 1):
+
 ```sh
-docker compose -f examples/docker/docker-compose.yml up --build
+UK_UID=$(id -u) UK_GID=$(id -g) docker compose up --build
 ```
+
+(Or from the repository root, pass `-f examples/docker/docker-compose.yml`.)
 
 Then test through the proxy:
 

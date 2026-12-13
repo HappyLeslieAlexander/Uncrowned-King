@@ -1,22 +1,24 @@
 # Local Docker Compose demo. Generate the certificate/key in this directory
 # first (see README.md), then:
 #
-#   docker compose -f examples/docker/docker-compose.yml up --build
+#   UK_UID=$(id -u) UK_GID=$(id -g) docker compose -f examples/docker/docker-compose.yml up --build
 #
-# The host UID/GID is used so the 0600 config/key files remain readable by the
-# non-root process inside the container on Linux. Note UID/GID are read-only,
-# non-exported shell variables: compose always sees the 1000 fallback unless
-# you export them explicitly (`export UID GID` does not work; copy the values,
-# e.g. `UID=$(id -u) GID=$(id -g) docker compose ...`). If your account is not
-# UID 1000, the 0600 mounts become unreadable and the container crash-loops.
+# The host UID/GID is passed via UK_UID/UK_GID (avoiding bash's read-only UID
+# shell variable) so the 0600 config/key files remain readable by the non-root
+# process inside the container on Linux. If UK_UID/UK_GID are unset and your
+# account is not UID 1000, the 0600 mounts become unreadable and the container
+# crash-loops.
 services:
   server:
     build:
       context: ../..
       target: server
-    user: "${UID:-1000}:${GID:-1000}"
+    user: "${UK_UID:-1000}:${UK_GID:-1000}"
     volumes:
-      - ./:/etc/uncrowned-king:ro
+      - ./server.toml:/etc/uncrowned-king/server.toml:ro
+      - ./policy.toml:/etc/uncrowned-king/policy.toml:ro
+      - ./server-cert.pem:/etc/uncrowned-king/server-cert.pem:ro
+      - ./server-key.pem:/etc/uncrowned-king/server-key.pem:ro
     ports:
       - "9443:9443/tcp"
       - "9443:9443/udp"
@@ -26,9 +28,12 @@ services:
     build:
       context: ../..
       target: client
-    user: "${UID:-1000}:${GID:-1000}"
+    user: "${UK_UID:-1000}:${UK_GID:-1000}"
     volumes:
-      - ./:/etc/uncrowned-king:ro
+      # Mount only the files the client needs so server-key.pem and server.toml
+      # are never exposed inside the client container.
+      - ./client.toml:/etc/uncrowned-king/client.toml:ro
+      - ./server-cert.pem:/etc/uncrowned-king/server-cert.pem:ro
     # The image binds 127.0.0.1 by default; this compose network is trusted,
     # so bind the container-wide address explicitly to make the published
     # host port work. The publish itself stays on host loopback.

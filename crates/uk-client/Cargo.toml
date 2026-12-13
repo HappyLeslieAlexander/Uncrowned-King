@@ -21,15 +21,16 @@ rand.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uk-auth = { path = "../uk-auth" }
-uk-mask = { path = "../uk-mask" }
 uk-policy = { path = "../uk-policy" }
 uk-proto = { path = "../uk-proto" }
+uk-stealth = { path = "../uk-stealth" }
 zeroize.workspace = true
 
 [dev-dependencies]

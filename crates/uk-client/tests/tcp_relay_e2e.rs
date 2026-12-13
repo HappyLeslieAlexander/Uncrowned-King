@@ -1101,7 +1101,10 @@ async fn run_udp_associate_server_unavailable_e2e() -> Result<(), TestError> {
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     })
     .await?;
 
@@ -2091,11 +2094,11 @@ async fn spawn_source_target(
 // client session while periodically injecting denied-target flows, then confirm
 // the session stays healthy with every byte intact. Uses persistent flows
 // (steady request/response) rather than connect churn, so it does not exhaust
-// ephemeral ports over a long run. Not a CI gate (duration-based); run manually
-// and set the duration via UK_SOAK_SECONDS (default 2s):
+// ephemeral ports over a long run. Runs in CI at the 2s default; for manual
+// long-duration soak testing, set the duration via UK_SOAK_SECONDS:
 //
 //     UK_SOAK_SECONDS=86400 cargo test -p uk-client --test tcp_relay_e2e --release \
-//         -- --ignored --nocapture soak_sustained_relay_and_chaos
+//         -- --nocapture soak_sustained_relay_and_chaos
 //
 // For memory / file-descriptor monitoring, run it under `/usr/bin/time -l`
 // (macOS) or `/usr/bin/time -v` (Linux) and watch max RSS across a long run.
@@ -2479,14 +2482,16 @@ async fn run_buffered_limit_e2e() -> Result<(), TestError> {
     let (target_addr, target_task) = spawn_read_to_eof_target().await?;
     let harness = RelayHarness::start_with_limits(
         Some(allow_loopback_policy(target_addr.port())),
-        test_limits_with_buffered_bytes_per_flow(1),
+        test_limits_with_buffered_bytes_per_flow(128),
     )
     .await?;
 
     let (mut socks, connect_reply) = open_socks_connect(harness.socks_addr, target_addr).await?;
     assert_eq!(connect_reply[1], SOCKS_REPLY_SUCCEEDED);
 
-    socks.write_all(b"over limit").await?;
+    // Send a single payload larger than the 128-byte per-flow buffer minimum so
+    // the server rejects the very first TCP_DATA frame before forwarding bytes.
+    socks.write_all(&[b'x'; 256]).await?;
     let mut eof = [0_u8; 1];
     assert_eq!(socks.read(&mut eof).await?, 0);
 
@@ -2499,12 +2504,15 @@ async fn run_client_buffered_limit_e2e() -> Result<(), TestError> {
     init_tracing();
 
     let mut harness = ClientBufferedLimitServerHarness::start().await?;
-    let (_socks, connect_reply) = open_socks_connect(
+    let (mut socks, connect_reply) = open_socks_connect(
         harness.socks_addr,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
     )
     .await?;
     assert_eq!(connect_reply[1], SOCKS_REPLY_SUCCEEDED);
+    // Signal the mock server that `open_flow` finished and the flow is now
+    // actively relaying before it injects the overflowing downlink frame.
+    socks.write_all(b"!").await?;
 
     assert_eq!(harness.observed_close_code().await?, TCP_CLOSE_ERROR);
     Ok(())
@@ -3097,8 +3105,8 @@ async fn run_malformed_udp_open_target_error_e2e() -> Result<(), TestError> {
         connect_authenticated_carrier(harness.client_config(SECRET)).await?;
 
     write_frame(&mut carrier, &malformed_udp_open_target_frame(1)?).await?;
-    // The 4-byte payload passes the frame-header length floor (the smallest
-    // legal `UDP_OPEN` is a 1-byte domain: type + len + "a" + port = 4 bytes),
+    // The 5-byte payload passes the frame-header length floor (the smallest
+    // legal `UDP_OPEN` is a 1-byte domain: type + len + "a" + port = 5 bytes),
     // so it reaches `UdpOpen::decode`, which rejects the unknown address type
     // as `InvalidTarget` and the server reports `Error(InvalidTarget)`
     // followed by `UDP_CLOSE`, instead of a session-level header error.
@@ -3456,12 +3464,15 @@ async fn run_malformed_server_relay_frame_error_e2e() -> Result<(), TestError> {
     init_tracing();
 
     let mut harness = MalformedFrameServerHarness::start().await?;
-    let (_socks, connect_reply) = open_socks_connect(
+    let (mut socks, connect_reply) = open_socks_connect(
         harness.socks_addr,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
     )
     .await?;
     assert_eq!(connect_reply[1], SOCKS_REPLY_SUCCEEDED);
+    // Confirm the client entered `Relaying` before injecting the malformed
+    // post-open relay frame.
+    socks.write_all(b"!").await?;
 
     assert_eq!(harness.received_error_code().await?, ErrorCode::Protocol);
     Ok(())
@@ -3471,12 +3482,15 @@ async fn run_wrong_protocol_server_frame_error_e2e() -> Result<(), TestError> {
     init_tracing();
 
     let mut harness = MalformedFrameServerHarness::start_wrong_protocol_frame().await?;
-    let (_socks, connect_reply) = open_socks_connect(
+    let (mut socks, connect_reply) = open_socks_connect(
         harness.socks_addr,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
     )
     .await?;
     assert_eq!(connect_reply[1], SOCKS_REPLY_SUCCEEDED);
+    // Confirm the client entered `Relaying` before injecting the wrong-protocol
+    // post-open relay frame.
+    socks.write_all(b"!").await?;
 
     assert_eq!(harness.received_error_code().await?, ErrorCode::Protocol);
     Ok(())
@@ -3654,6 +3668,7 @@ async fn run_server_listener_shutdown_e2e() -> Result<(), TestError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_server_observability_e2e() -> Result<(), TestError> {
     init_tracing();
 
@@ -3713,7 +3728,10 @@ async fn run_server_observability_e2e() -> Result<(), TestError> {
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     })
     .await?;
 
@@ -3814,7 +3832,10 @@ async fn quic_carrier_round_trips_tcp_relay() -> Result<(), TestError> {
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     })
     .await?;
 
@@ -3887,7 +3908,10 @@ async fn quic_transport_keep_alive_preserves_idle_connection() -> Result<(), Tes
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     };
 
     // QUIC transport idle timeout is min(2s, 5s) = 2s.
@@ -3900,7 +3924,6 @@ async fn quic_transport_keep_alive_preserves_idle_connection() -> Result<(), Tes
         Some(QuicTransportOverrides {
             keep_alive: Some(Duration::from_millis(200)),
             max_idle: Duration::from_secs(2),
-            mask_keys: None,
         }),
     )
     .await?;
@@ -3987,7 +4010,10 @@ async fn quic_transport_without_keep_alive_times_out_on_idle() -> Result<(), Tes
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     };
 
     // Keep-alive is disabled (None); max_idle is 1s.
@@ -3996,7 +4022,6 @@ async fn quic_transport_without_keep_alive_times_out_on_idle() -> Result<(), Tes
         Some(QuicTransportOverrides {
             keep_alive: None,
             max_idle: Duration::from_secs(1),
-            mask_keys: None,
         }),
     )
     .await?;
@@ -4217,7 +4242,10 @@ async fn quic_carrier_relays_udp_over_datagram() -> Result<(), TestError> {
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     })
     .await?;
 
@@ -4306,7 +4334,10 @@ async fn quic_carrier_falls_back_to_udp_frame_for_large_payload() -> Result<(), 
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     })
     .await?;
 
@@ -4470,7 +4501,10 @@ async fn run_quic_multiple_udp_associations_e2e() -> Result<(), TestError> {
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     })
     .await?;
 
@@ -4546,6 +4580,7 @@ async fn run_client_observability_e2e() -> Result<(), TestError> {
     initial_config.server_addr = unavailable_primary.to_string();
     initial_config.server_addrs = Some(vec![server_addr.to_string()]);
     initial_config.observability_listen = Some(observability_addr.to_string());
+    initial_config.keep_health_session = Some(true);
     let ReloadableSocksListener {
         socks_addr,
         reload_handle,
@@ -4660,6 +4695,7 @@ async fn run_client_health_readiness_e2e() -> Result<(), TestError> {
     let observability_addr = unused_loopback_addr().await?;
     let mut config = test_client_config(server_addr, &cert_path, SECRET);
     config.observability_listen = Some(observability_addr.to_string());
+    config.keep_health_session = Some(true);
     let (client_shutdown_tx, client_shutdown_rx) = oneshot::channel();
     let (_socks_addr, mut client_task) = start_socks5_listener_until_shutdown(config, async {
         let _ = client_shutdown_rx.await;
@@ -5406,7 +5442,10 @@ async fn run_server_active_session_shutdown_e2e() -> Result<(), TestError> {
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     })
     .await?
     .0;
@@ -5453,7 +5492,10 @@ async fn run_socks_listener_shutdown_e2e() -> Result<(), TestError> {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         },
         async {
             let _ = shutdown_rx.await;
@@ -5509,7 +5551,10 @@ async fn run_socks_listener_shutdown_cancels_pending_open_e2e() -> Result<(), Te
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         },
         async {
             let _ = shutdown_rx.await;
@@ -5578,7 +5623,10 @@ async fn run_socks_listener_shutdown_cancels_pending_udp_open_e2e() -> Result<()
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         },
         async {
             let _ = shutdown_rx.await;
@@ -5666,7 +5714,10 @@ async fn run_socks_listener_shutdown_during_connect_with_request(
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         },
         async {
             let _ = shutdown_rx.await;
@@ -5689,6 +5740,7 @@ async fn run_socks_listener_shutdown_during_connect_with_request(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_socks_udp_datagram_shutdown_during_reconnect_e2e() -> Result<(), TestError> {
     init_tracing();
 
@@ -5749,7 +5801,10 @@ async fn run_socks_udp_datagram_shutdown_during_reconnect_e2e() -> Result<(), Te
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: Some(true),
+            max_session_lifetime_seconds: None,
         },
         async {
             let _ = shutdown_rx.await;
@@ -5846,7 +5901,10 @@ async fn run_udp_carrier_recovery_e2e() -> Result<(), TestError> {
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     })
     .await?;
 
@@ -5973,7 +6031,10 @@ impl ServerHarness {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         }
     }
 }
@@ -6110,7 +6171,10 @@ impl MalformedFrameServerHarness {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         })
         .await?;
 
@@ -6180,10 +6244,15 @@ impl ClientBufferedLimitServerHarness {
             max_pending_open_bytes: None,
             max_socks_connections: None,
             max_buffered_bytes_per_session: None,
-            max_buffered_bytes_per_flow: Some(1),
+            // One minimum-charged frame (`MIN_BUFFERED_FLOW_FRAME_CHARGE = 128`)
+            // fits the 0-byte open-ack while the subsequent 256-byte frame overflows.
+            max_buffered_bytes_per_flow: Some(128),
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         })
         .await?;
 
@@ -6271,7 +6340,10 @@ impl UdpStreamFallbackDisabledServerHarness {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         })
         .await?;
 
@@ -6357,7 +6429,10 @@ impl AckGatedOpenServerHarness {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         })
         .await?;
 
@@ -6448,7 +6523,10 @@ impl PendingOpenCancelServerHarness {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         })
         .await?;
 
@@ -6524,7 +6602,10 @@ impl PendingUdpOpenCancelServerHarness {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         })
         .await?;
 
@@ -6627,7 +6708,10 @@ impl MissingPongServerHarness {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions: None,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         })
         .await?;
 
@@ -6676,12 +6760,30 @@ async fn run_malformed_frame_server(
             let ack = Frame::new(FrameType::TcpData, 0, flow_id, Bytes::new())?;
             write_frame(&mut stream, &ack).await?;
 
+            let trigger = tokio::time::timeout(
+                Duration::from_secs(3),
+                read_frame(&mut stream, FrameLimits::default()),
+            )
+            .await??;
+            assert_eq!(trigger.header.frame_type, FrameType::TcpData);
+            assert_eq!(trigger.header.id, flow_id);
+            assert_eq!(trigger.payload, Bytes::from_static(b"!"));
+
             let malformed_close = Frame::new(FrameType::TcpClose, 0, flow_id, Bytes::new())?;
             write_frame(&mut stream, &malformed_close).await?;
         }
         MalformedFrameScenario::WrongProtocolFrameAfterOpen => {
             let ack = Frame::new(FrameType::TcpData, 0, flow_id, Bytes::new())?;
             write_frame(&mut stream, &ack).await?;
+
+            let trigger = tokio::time::timeout(
+                Duration::from_secs(3),
+                read_frame(&mut stream, FrameLimits::default()),
+            )
+            .await??;
+            assert_eq!(trigger.header.frame_type, FrameType::TcpData);
+            assert_eq!(trigger.header.id, flow_id);
+            assert_eq!(trigger.payload, Bytes::from_static(b"!"));
 
             let wrong_protocol = Frame::new(
                 FrameType::UdpData,
@@ -6753,7 +6855,15 @@ async fn run_client_buffered_limit_server(
 
     let ack = Frame::new(FrameType::TcpData, 0, flow_id, Bytes::new())?;
     write_frame(&mut stream, &ack).await?;
-    let oversized = Frame::new(FrameType::TcpData, 0, flow_id, Bytes::from_static(b"xx"))?;
+    let trigger = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_frame(&mut stream, FrameLimits::default()),
+    )
+    .await??;
+    assert_eq!(trigger.header.frame_type, FrameType::TcpData);
+    assert_eq!(trigger.header.id, flow_id);
+    assert_eq!(trigger.payload, Bytes::from_static(b"!"));
+    let oversized = Frame::new(FrameType::TcpData, 0, flow_id, Bytes::from(vec![b'x'; 256]))?;
     write_frame(&mut stream, &oversized).await?;
 
     let resource_limit = tokio::time::timeout(
@@ -6938,7 +7048,12 @@ async fn run_missing_pong_server(
             write_frame(&mut stream, &empty_pong_frame).await?;
         }
         PongBehavior::WrongNonce => {
-            let ping_nonce = u64::from_be_bytes(ping.payload.as_ref().try_into()?);
+            let nonce_bytes: [u8; 8] = ping
+                .payload
+                .get(..8)
+                .ok_or("test ping payload shorter than 8-byte nonce")?
+                .try_into()?;
+            let ping_nonce = u64::from_be_bytes(nonce_bytes);
             let wrong_nonce = ping_nonce
                 .checked_add(1)
                 .ok_or("test ping nonce overflow")?;
@@ -7357,7 +7472,10 @@ impl RelayHarness {
             max_buffered_bytes_per_flow: None,
             max_carrier_sessions,
             relay_buffer_size: None,
-            masking: None,
+            stealth: None,
+            socks_auth: None,
+            keep_health_session: None,
+            max_session_lifetime_seconds: None,
         })
         .await?;
 
@@ -7751,8 +7869,10 @@ fn test_server_config(
             not_before: None,
             not_after: None,
             policy_group: Some("default".to_owned()),
+            short_id: None,
         }],
-        masking: None,
+        stealth: None,
+        privacy_log: None,
     }
 }
 
@@ -7783,7 +7903,10 @@ fn test_client_config(server_addr: SocketAddr, cert_path: &Path, secret: &str) -
         max_buffered_bytes_per_flow: None,
         max_carrier_sessions: None,
         relay_buffer_size: None,
-        masking: None,
+        stealth: None,
+        socks_auth: None,
+        keep_health_session: None,
+        max_session_lifetime_seconds: None,
     }
 }
 
@@ -8075,7 +8198,7 @@ fn malformed_udp_open_target_frame(flow_id: u64) -> Result<Frame, TestError> {
         FrameType::UdpOpen,
         0,
         flow_id,
-        Bytes::from_static(&[0xff, 0x00, 0x00, 0x35]),
+        Bytes::from_static(&[0xff, 0x01, b'a', 0x00, 0x35]),
     )?)
 }
 

@@ -48,6 +48,73 @@ stringData:
     cert_path = "/etc/uncrowned-king/server-cert.pem"
     key_path = "/etc/uncrowned-king/server-key.pem"
     policy_path = "/etc/uncrowned-king/policy.toml"
+    privacy_log = true
+
+    [limits]
+    # Keep max_total_buffered_bytes (128 MiB) well below the pod memory limit
+    # (512Mi) so application-level backpressure engages long before OOMKill.
+    max_sessions = 128
+    max_handshakes = 512
+    max_streams = 256
+    max_udp_flows = 128
+    max_buffered_bytes_per_session = 8388608
+    max_buffered_bytes_per_flow = 2097152
+    max_total_streams = 16384
+    max_total_buffered_bytes = 134217728
+    relay_buffer_size = 16364
+
+    # For stealth TLS 1.3 mode (own_cert / pinned_self_signed / reality),
+    # remove quic_listen, omit cert_path/key_path in reality mode (required for
+    # own_cert and pinned_self_signed), add stealth.key to the Secret below
+    # (staged 0600 at /etc/uncrowned-king/stealth.key), add short_id on each
+    # credential, and configure [stealth]:
+    # - own_cert mode: server-cert.pem/server-key.pem MUST use a UK-dedicated
+    #   keypair whose algorithm-level canonical public key (RSA PKCS#1/PSS,
+    #   ECDSA P-256/P-384/P-521, Ed25519/Ed448) differs from fallback_dest and
+    #   all mandatory non-empty DNS-only server_names targets (IP literals are
+    #   rejected). uk-server authenticates every resolved endpoint x server_names
+    #   via full TLS 1.3 (CertificateVerify + Server Finished + WebPKI or
+    #   optional fallback_ca_cert_path / fallback_pinned_cert_sha256). Startup
+    #   Conflicted refuses to start; runtime Unknown, intra-generation
+    #   Conflicted (latched until SIGHUP installs a verified distinct keypair),
+    #   expired TTL, or probes without a complete TLS ClientHello matching
+    #   server_names hold /readyz = 503 and close with ZERO bytes forwarded
+    #   (BlockedUnsafeFallback). Authorized fallback dials only verified
+    #   endpoints; avoid heterogeneous L4 LB VIPs behind fallback_dest (prefer
+    #   loopback, UDS, or per-instance addresses). Strict RFC 8446 own_cert
+    #   backends must present RSA (rsaEncryption) or ECDSA P-256/P-384 certs
+    #   (matching HelloChrome_155). Clients must pin ONLY UK leaf certificates
+    #   (never pin fallback_dest's cert).
+    # - xver > 0 with a non-UDS, non-loopback fallback_dest forwards client
+    #   source IPs upstream (not covered by privacy_log; uk-server emits a
+    #   server.stealth.proxy_protocol_non_local_fallback warning).
+    # - SIGHUP scope: server_names, fallback_ca_cert_path,
+    #   fallback_pinned_cert_sha256, limit_fallback_upload, and
+    #   limit_fallback_download hot-reload on SIGHUP; other [stealth] fields
+    #   (including fallback_verification_ttl_seconds, xver, and
+    #   max_fallback_connections) require a restart. In this K8s manifest files
+    #   are staged once at pod start, so run `kubectl rollout restart` after edits.
+    # [stealth]
+    # mode = "reality"
+    # private_key_path = "/etc/uncrowned-king/stealth.key"
+    # fallback_dest = "cdn.example.com:443"  # or UDS on Unix: "unix:///run/nginx/fallback.sock" / "unix:/path" / "/path"
+    # fallback_sni = "cdn.example.com"
+    # server_names = ["cdn.example.com"]     # mandatory non-empty DNS hostnames in own_cert
+    # fallback_idle_timeout_seconds = 60
+    # xver = 0                      # outbound PROXY protocol: 0 = disabled, 1 = v1, 2 = v2 (restart-required)
+    # max_fallback_connections = 1024  # max concurrent fallback relays (restart-required)
+    # # own_cert-only optional fallback verification fields (forbidden in reality / pinned_self_signed):
+    # # fallback_ca_cert_path = "/etc/uncrowned-king/fallback-ca.crt"
+    # # fallback_pinned_cert_sha256 = ["SHA256 Fingerprint=AA:BB:..."]  # must NOT match UK's own leaf cert
+    # # fallback_verification_ttl_seconds = 900  # range 5..=3600 (restart-required)
+    # [stealth.limit_fallback_upload]
+    # after_bytes = 524288
+    # bytes_per_sec = 131072
+    # burst_bytes = 65536
+    # [stealth.limit_fallback_download]
+    # after_bytes = 1048576
+    # bytes_per_sec = 262144
+    # burst_bytes = 65536
 
     [[credentials]]
     key_id = "REPLACE_ME"
@@ -58,6 +125,9 @@ stringData:
     REPLACE_ME_WITH_PEM_CERTIFICATE_CHAIN
   server-key.pem: |
     REPLACE_ME_WITH_PEM_PRIVATE_KEY
+  # Optional in own_cert mode when fallback_dest uses a private CA:
+  # fallback-ca.crt: |
+  #   REPLACE_ME_WITH_FALLBACK_PEM_CA_CERTIFICATE
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -67,6 +137,11 @@ metadata:
   labels:
     app.kubernetes.io/name: uncrowned-king-server
 spec:
+  # StealthReplayCache is in-memory per Pod (not shared across replicas). When
+  # [stealth] is enabled, configure L4 source-IP sessionAffinity on the Service
+  # (noting a bounded cross-replica replay window within auth_skew_seconds),
+  # give each replica its own stealth.key, or set replicas: 1 (and remove the
+  # minAvailable: 1 PodDisruptionBudget below so drains do not block).
   replicas: 2
   # Never drop below full capacity during a rollout, and admit a new pod only
   # after it passes readiness (/readyz). Combined with the PodDisruptionBudget
@@ -112,17 +187,27 @@ spec:
           args:
             - |
               set -eu
-              cp /staging/secret/server.toml \
-                 /staging/secret/server-cert.pem \
-                 /staging/secret/server-key.pem \
-                 /etc/uncrowned-king/
-              cp /staging/policy/policy.toml /etc/uncrowned-king/
+              umask 077
               case "${POD_IP}" in *:*) POD_HOST="[${POD_IP}]" ;; *) POD_HOST="${POD_IP}" ;; esac
-              sed -i "s/__POD_IP__/${POD_HOST}/g" /etc/uncrowned-king/server.toml
-              chmod 0600 /etc/uncrowned-king/server.toml \
-                         /etc/uncrowned-king/server-cert.pem \
-                         /etc/uncrowned-king/server-key.pem \
-                         /etc/uncrowned-king/policy.toml
+              sed "s|^observability_listen = \"__POD_IP__:|observability_listen = \"${POD_HOST}:|" /staging/secret/server.toml > /etc/uncrowned-king/server.toml
+              cp /staging/policy/policy.toml /etc/uncrowned-king/policy.toml
+              chmod 0600 /etc/uncrowned-king/server.toml /etc/uncrowned-king/policy.toml
+              if [ -f /staging/secret/server-cert.pem ]; then
+                cp /staging/secret/server-cert.pem /etc/uncrowned-king/server-cert.pem
+                chmod 0600 /etc/uncrowned-king/server-cert.pem
+              fi
+              if [ -f /staging/secret/server-key.pem ]; then
+                cp /staging/secret/server-key.pem /etc/uncrowned-king/server-key.pem
+                chmod 0600 /etc/uncrowned-king/server-key.pem
+              fi
+              if [ -f /staging/secret/stealth.key ]; then
+                cp /staging/secret/stealth.key /etc/uncrowned-king/stealth.key
+                chmod 0600 /etc/uncrowned-king/stealth.key
+              fi
+              if [ -f /staging/secret/fallback-ca.crt ]; then
+                cp /staging/secret/fallback-ca.crt /etc/uncrowned-king/fallback-ca.crt
+                chmod 0600 /etc/uncrowned-king/fallback-ca.crt
+              fi
           env:
             - name: POD_IP
               valueFrom:
@@ -158,6 +243,7 @@ spec:
           args:
             - "--config"
             - "/etc/uncrowned-king/server.toml"
+            # - "--require-stealth"  # Uncomment to refuse non-stealth startup or SIGHUP reload
             - "serve"
           ports:
             - name: uk-tcp
@@ -190,11 +276,11 @@ spec:
               drop: ["ALL"]
           resources:
             requests:
-              cpu: "100m"
-              memory: "64Mi"
+              cpu: "200m"
+              memory: "128Mi"
             limits:
               cpu: "1"
-              memory: "256Mi"
+              memory: "512Mi"
           volumeMounts:
             # The staged copy, not the Secret itself. NOTE: because the files are
             # copied at pod start, editing the Secret or ConfigMap does NOT reach
@@ -219,7 +305,7 @@ spec:
         - name: runtime-config
           emptyDir:
             medium: Memory
-            sizeLimit: 1Mi
+            sizeLimit: 8Mi
 ---
 apiVersion: v1
 kind: Service
@@ -307,25 +393,34 @@ spec:
         - protocol: TCP
           port: 53
     # Allow outbound traffic to target destinations, strictly excluding
-    # private RFC 1918 networks, loopback, and cloud provider metadata addresses.
+    # private RFC 1918 networks, loopback, "this network" (0.0.0.0/8), and
+    # cloud provider metadata addresses.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              - 0.0.0.0/8
               - 10.0.0.0/8
               - 172.16.0.0/12
               - 192.168.0.0/16
               - 127.0.0.0/8
               - 169.254.0.0/16
               - 169.254.169.254/32
+              - 100.64.0.0/10
               - 100.100.100.200/32
               - 168.63.129.16/32
+              - 192.0.0.0/24
+              - 192.0.0.192/32
         - ipBlock:
             cidr: "::/0"
             except:
+              - "::/128"
               - "::1/128"
               - "fc00::/7"
               - "fe80::/10"
+              - "fec0::/10"
               - "fd00:ec2::254/128"
               - "::ffff:0:0/96"
+              - "::ffff:0:0:0/96"
+              - "64:ff9b:1::/48"
 

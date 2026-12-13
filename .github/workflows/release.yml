@@ -10,9 +10,7 @@ on:
       - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
-  contents: write # create the release and upload assets
-  packages: write # push images to GHCR
-  id-token: write # cosign keyless signing
+  contents: read
 
 env:
   SERVER_IMAGE: ghcr.io/happylesliealexander/uncrowned-king-server
@@ -20,111 +18,537 @@ env:
 
 jobs:
   create-release:
-    name: Create GitHub release
+    name: Create GitHub release draft
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create draft GitHub release and verify signed commit/tag
+      actions: read # query ci.yml workflow runs and jobs for green CI gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      # Both binaries report CARGO_PKG_VERSION as `--version`, so a tag that
-      # disagrees with the workspace version ships binaries that misreport
-      # themselves. Every other job `needs:` this one, so failing here aborts
-      # the whole release.
-      - name: Verify tag matches workspace version
+      # Both binaries report CARGO_PKG_VERSION as `--version`, and Helm/K8s
+      # manifests + CHANGELOG must stay atomically synchronized with the tag
+      # (AGENTS.md §4). Every other job `needs:` this one, so failing here
+      # aborts the whole release before publishing any artifact.
+      - name: Verify tag matches workspace and deployment versions
         run: |
           set -euo pipefail
-          version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match workspace version ${version} in Cargo.toml"
-            exit 1
-          fi
-          echo "tag ${GITHUB_REF_NAME} matches workspace version ${version}"
-      # A tag alone says nothing about test status: without this gate a
-      # semver tag pushed onto a red main would still publish binaries,
-      # images and signatures. Polls the tagged commit's check runs (the
-      # normal flow pushes the tag after CI is green, so this exits
-      # immediately) and fails the release if any check failed.
-      - name: Require green CI on the tagged commit
+          tag="${GITHUB_REF_NAME}"
+          expected_ver="${tag#v}"
+          python3 - "${tag}" "${expected_ver}" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          tag, ver = sys.argv[1], sys.argv[2]
+          errors = []
+
+          cargo_txt = Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_txt, re.M)
+          if not m or m.group(1) != ver:
+              errors.append(f"Cargo.toml workspace version ({m.group(1) if m else 'missing'}) != {ver}")
+
+          lock_txt = Path("Cargo.lock").read_text(encoding="utf-8")
+          for crate in ("uk-auth", "uk-client", "uk-policy", "uk-proto", "uk-server", "uk-stealth"):
+              m_lk = re.search(
+                  rf'^\[\[package\]\]\nname = "{re.escape(crate)}"\nversion = "([^"]+)"',
+                  lock_txt,
+                  re.M,
+              )
+              if not m_lk or m_lk.group(1) != ver:
+                  errors.append(f"Cargo.lock {crate} version ({m_lk.group(1) if m_lk else 'missing'}) != {ver}")
+
+          chart_txt = Path("deploy/helm/uncrowned-king/Chart.yaml").read_text(encoding="utf-8")
+          m_cv = re.search(r'^version:\s*(\S+)', chart_txt, re.M)
+          m_av = re.search(r'^appVersion:\s*"?([^"\s]+)"?', chart_txt, re.M)
+          if not m_cv or m_cv.group(1) != ver:
+              errors.append(f"Chart.yaml version ({m_cv.group(1) if m_cv else 'missing'}) != {ver}")
+          if not m_av or m_av.group(1) != tag:
+              errors.append(f"Chart.yaml appVersion ({m_av.group(1) if m_av else 'missing'}) != {tag}")
+
+          values_txt = Path("deploy/helm/uncrowned-king/values.yaml").read_text(encoding="utf-8")
+          for comp in ("server", "client"):
+              m_img = re.search(
+                  rf'^{comp}:\n(?:  .*\n|\n)*?  image:\n(?:    .*\n)*?    tag:\s*"?([^"\s]+)"?',
+                  values_txt,
+                  re.M,
+              )
+              if not m_img or m_img.group(1) != tag:
+                  errors.append(f"values.yaml {comp}.image.tag ({m_img.group(1) if m_img else 'missing'}) != {tag}")
+
+          for comp in ("server", "client"):
+              k8s_path = Path(f"deploy/kubernetes/uncrowned-king-{comp}.yaml")
+              k8s_txt = k8s_path.read_text(encoding="utf-8")
+              want_img = f"ghcr.io/happylesliealexander/uncrowned-king-{comp}:{tag}"
+              img_re = re.compile(
+                  rf'^\s+image:\s*(?:"{re.escape(want_img)}"|\'{re.escape(want_img)}\'|{re.escape(want_img)})\s*$',
+                  re.M,
+              )
+              if not img_re.search(k8s_txt):
+                  errors.append(f"{k8s_path} missing exact non-comment image: {want_img}")
+
+          changelog_txt = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          if not re.search(rf'^## \[{re.escape(ver)}\]', changelog_txt, re.M):
+              errors.append(f"CHANGELOG.md missing release heading ## [{ver}]")
+          if not re.search(rf'^\[{re.escape(ver)}\]:\s+https://', changelog_txt, re.M):
+              errors.append(f"CHANGELOG.md missing bottom reference link [{ver}]: ...")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"Verified tag {tag} matches Cargo.toml, Cargo.lock (6 crates), Chart.yaml, values.yaml, standalone K8s manifests, and CHANGELOG.md")
+          PY
+      # Release commits and tags must be cryptographically signed (AGENTS.md §4).
+      # Verify both the commit and the annotated tag via GitHub's verification API
+      # before creating any release draft or building artifacts.
+      - name: Verify signed commit and annotated tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           sha="${GITHUB_SHA}"
+          tag="${GITHUB_REF_NAME}"
+
+          commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}")"
+          if ! printf '%s\n' "${commit_json}" | jq -e '.commit.verification.verified == true' >/dev/null; then
+            reason="$(printf '%s\n' "${commit_json}" | jq -r '.commit.verification.reason // "unknown"')"
+            echo "::error::Release commit ${sha} does not have a GitHub-verified signature (reason=${reason}); sign with git commit -S"
+            exit 1
+          fi
+
+          ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}")"
+          if ! printf '%s\n' "${ref_json}" | jq -e --arg ref "refs/tags/${tag}" '
+              type == "object"
+              and .ref == $ref
+              and .object.type == "tag"
+              and ((.object.sha // "") | length > 0)
+            ' >/dev/null; then
+            echo "::error::Release tag ${tag} must resolve to an exact signed annotated tag ref refs/tags/${tag}; sign with git tag -s"
+            exit 1
+          fi
+          tag_sha="$(printf '%s\n' "${ref_json}" | jq -r '.object.sha')"
+
+          tag_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}")"
+          if ! printf '%s\n' "${tag_json}" | jq -e --arg sha "${sha}" --arg tag "${tag}" '
+              .tag == $tag
+              and .object.type == "commit"
+              and .object.sha == $sha
+              and .verification.verified == true
+            ' >/dev/null; then
+            reason="$(printf '%s\n' "${tag_json}" | jq -r '.verification.reason // "unknown"')"
+            tag_name="$(printf '%s\n' "${tag_json}" | jq -r '.tag // "unknown"')"
+            target_sha="$(printf '%s\n' "${tag_json}" | jq -r '.object.sha // "unknown"')"
+            echo "::error::Annotated tag ${tag} failed signature/target verification (tag=${tag_name}, target=${target_sha}, expected=${sha}, reason=${reason})"
+            exit 1
+          fi
+          echo "Verified signed commit ${sha} and signed annotated tag ${tag} (${tag_sha})"
+      # A tag alone says nothing about test status: without this gate a
+      # semver tag pushed onto a red main would still publish binaries,
+      # images and signatures. Scope strictly to .github/workflows/ci.yml
+      # push-to-main runs on GITHUB_SHA in this repository so pull_request
+      # merge runs, fork runs, or cancelled external runs cannot spoof or
+      # poison the required CI gate.
+      - name: Require green CI (ci.yml) on the tagged commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha="${GITHUB_SHA}"
+          repo="${GITHUB_REPOSITORY}"
+          required_jobs='[
+            "Test (ubuntu-latest - 1.85.0)",
+            "Test (ubuntu-latest - stable)",
+            "Test (macos-latest - 1.85.0)",
+            "Test (macos-latest - stable)",
+            "Security & License Audit",
+            "Helm Chart Validation",
+            "Docker Image Smoke",
+            "E2E Hardening Suite"
+          ]'
           for attempt in $(seq 1 30); do
-            conclusions="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/check-runs" --paginate -q '[.check_runs[].conclusion] | join(" ")' | tr '\n' ' ')"
-            if echo "${conclusions}" | grep -Eq 'failure|cancelled|timed_out|startup_failure'; then
-              echo "::error::CI on ${sha} has failing checks: ${conclusions}"
+            selected_run="$(
+              gh api "repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=100" --paginate \
+              | jq -s --arg sha "${sha}" --arg repo "${repo}" '
+                  [
+                    .[].workflow_runs[]
+                    | select(
+                        .head_sha == $sha
+                        and .event == "push"
+                        and .head_branch == "main"
+                        and ((.head_repository.full_name // "") == $repo)
+                      )
+                  ]
+                  | max_by(.id) // empty
+                '
+            )"
+            if [ -z "${selected_run}" ]; then
+              echo "No ci.yml push-to-main workflow run found yet for ${sha} (attempt ${attempt}/30); waiting..."
+              sleep 20
+              continue
+            fi
+
+            ci_run_id="$(printf '%s\n' "${selected_run}" | jq -r '.id')"
+            ci_run_status="$(printf '%s\n' "${selected_run}" | jq -r '.status')"
+            ci_run_conclusion="$(printf '%s\n' "${selected_run}" | jq -r '.conclusion // "null"')"
+            ci_run_attempt="$(printf '%s\n' "${selected_run}" | jq -r '.run_attempt // 1')"
+
+            if [ "${ci_run_status}" = "completed" ] && [ "${ci_run_conclusion}" != "success" ]; then
+              echo "::error::Latest ci.yml push-to-main run #${ci_run_id} on ${sha} concluded with ${ci_run_conclusion}"
               exit 1
             fi
-            if [ -n "$(echo "${conclusions}" | tr -d ' ')" ] && ! echo "${conclusions}" | grep -q 'null'; then
-              echo "All checks on ${sha} concluded successfully: ${conclusions}"
+
+            ci_jobs="$(
+              gh api "repos/${repo}/actions/runs/${ci_run_id}/jobs?filter=all&per_page=100" --paginate \
+              | jq -s --argjson required "${required_jobs}" '
+                  [ .[].jobs[] | select(.name as $n | $required | index($n) != null) ]
+                  | group_by(.name)
+                  | map(max_by([.run_attempt // 0, .id // 0]))
+                '
+            )"
+            failing="$(
+              printf '%s\n' "${ci_jobs}" \
+              | jq -r --arg run_status "${ci_run_status}" --argjson run_attempt "${ci_run_attempt}" '
+                  [
+                    .[]
+                    | select(
+                        .status == "completed"
+                        and .conclusion != "success"
+                        and ($run_status == "completed" or ((.run_attempt // 1) >= $run_attempt))
+                      )
+                    | "\(.name)=\(.conclusion // "null")"
+                  ]
+                  | join(", ")
+                '
+            )"
+            if [ -n "${failing}" ]; then
+              echo "::error::ci.yml run #${ci_run_id} (attempt ${ci_run_attempt}) on ${sha} has failing jobs: ${failing}"
+              exit 1
+            fi
+
+            if [ "${ci_run_status}" = "completed" ] && [ "${ci_run_conclusion}" = "success" ] \
+              && printf '%s\n' "${ci_jobs}" \
+                | jq -e --argjson required "${required_jobs}" '
+                    length > 0
+                    and all(.status == "completed" and .conclusion == "success")
+                    and (($required - [.[].name]) | length == 0)
+                  ' >/dev/null; then
+              summary="$(printf '%s\n' "${ci_jobs}" | jq -r '[.[] | "\(.name)=\(.conclusion)"] | join(", ")')"
+              echo "ci.yml push-to-main run #${ci_run_id} on ${sha} succeeded with all required jobs: ${summary}"
               exit 0
             fi
-            echo "Checks on ${sha} still running (attempt ${attempt}/30); waiting..."
+
+            pending="$(
+              printf '%s\n' "${ci_jobs}" \
+              | jq -r --argjson required "${required_jobs}" --argjson run_attempt "${ci_run_attempt}" '
+                  (
+                    [ .[] | select(.status != "completed" or ((.run_attempt // 1) < $run_attempt and .conclusion != "success")) | "\(.name)=\(.status)" ]
+                    + [ ($required - [.[].name])[] | "\(.)=missing" ]
+                  ) | join(", ")
+                '
+            )"
+            echo "ci.yml run #${ci_run_id} (attempt=${ci_run_attempt}, status=${ci_run_status}) still running or missing jobs (attempt ${attempt}/30): ${pending:-none}"
             sleep 20
           done
-          echo "::error::Timed out waiting for CI on ${sha}; push the release tag after CI is green"
+          echo "::error::Timed out waiting for green ci.yml push-to-main run on ${sha}; push the release tag after CI is green"
           exit 1
-      - name: Create release from CHANGELOG
+      - name: Create draft release from CHANGELOG
         uses: taiki-e/create-gh-release-action@eba8ea96c86cca8a37f1b56e94b4d13301fba651 # v1.11.0
         with:
           changelog: CHANGELOG.md
+          draft: true
           token: ${{ secrets.GITHUB_TOKEN }}
 
   binaries:
     name: Binaries (${{ matrix.target }})
     needs: create-release
+    outputs:
+      linux_x64: ${{ steps.package.outputs.linux_x64 }}
+      linux_arm64: ${{ steps.package.outputs.linux_arm64 }}
+      mac_x64: ${{ steps.package.outputs.mac_x64 }}
+      mac_arm64: ${{ steps.package.outputs.mac_arm64 }}
+    permissions:
+      contents: write # upload verified release binary archives and checksums
     strategy:
       fail-fast: false
       matrix:
         include:
           # Fully-static musl Linux binaries (no libc dependency at runtime).
           - target: x86_64-unknown-linux-musl
+            digest_key: linux_x64
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
+            digest_key: linux_arm64
             os: ubuntu-latest
           # macOS cannot link the system libraries statically; both targets
           # build on macos-14 (Apple Silicon cross-compiles the x86_64 target and
           # avoids the retiring macos-13 Intel runner class).
           - target: x86_64-apple-darwin
+            digest_key: mac_x64
             os: macos-14
           - target: aarch64-apple-darwin
+            digest_key: mac_arm64
             os: macos-14
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Build and upload binaries
+      # Decouple cross-compilation from archive creation and upload: run the
+      # action strictly in dry-run mode (no token passed, nothing uploaded),
+      # then discard its unhardened tarball and repackage from target/<triple>/
+      # release with normalized 0/0 ownership, explicit symbolic modes,
+      # stripped metadata, and pre-upload verification aligned with `sbom`.
+      - name: Build release binaries (dry-run; no upload)
         uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
         with:
           bin: uk-server,uk-client
           target: ${{ matrix.target }}
           archive: uncrowned-king-$tag-$target
-          include: LICENSE,README.md
-          checksum: sha256
+          leading-dir: true
           locked: true
-          token: ${{ secrets.GITHUB_TOKEN }}
+          dry-run: true
+          dry-run-intended: true
+      - name: Package and verify hardened archive
+        id: package
+        env:
+          TARGET: ${{ matrix.target }}
+          TOP_DIR: uncrowned-king-${{ github.ref_name }}-${{ matrix.target }}
+          ARCHIVE: uncrowned-king-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          CHECKSUM: uncrowned-king-${{ github.ref_name }}-${{ matrix.target }}.sha256
+          KEY: ${{ matrix.digest_key }}
+        run: |
+          set -euo pipefail
+          rm -f -- "${ARCHIVE}" "${CHECKSUM}" "${ARCHIVE}.sha256"
+
+          if [ "$(uname -s)" = "Darwin" ]; then
+            if ! command -v gtar >/dev/null 2>&1; then
+              brew install gnu-tar >/dev/null
+            fi
+            TAR_BIN="gtar"
+          else
+            TAR_BIN="tar"
+          fi
+
+          target_root="$(cargo metadata --format-version=1 --no-deps | jq -er '.target_directory')"
+          bin_dir="${target_root}/${TARGET}/release"
+          for bin in uk-server uk-client; do
+            if [ ! -f "${bin_dir}/${bin}" ] || [ ! -s "${bin_dir}/${bin}" ]; then
+              echo "::error::expected non-empty compiled binary at ${bin_dir}/${bin}"
+              exit 1
+            fi
+          done
+
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "${work_dir}"' EXIT
+          stage_root="${work_dir}/stage"
+          stage_dir="${stage_root}/${TOP_DIR}"
+          mkdir -p "${stage_dir}"
+          cp -- "${bin_dir}/uk-server" "${bin_dir}/uk-client" LICENSE README.md "${stage_dir}/"
+
+          # Clear special bits (setuid/setgid/sticky) with symbolic chmod and
+          # enforce explicit deterministic permissions before archiving.
+          chmod a-s,a-t,u=rwx,go=rx "${stage_dir}" "${stage_dir}/uk-server" "${stage_dir}/uk-client"
+          chmod a-s,a-t,u=rw,go=r "${stage_dir}/LICENSE" "${stage_dir}/README.md"
+
+          source_date_epoch="$(git log -1 --format=%ct)"
+          COPYFILE_DISABLE=1 "${TAR_BIN}" -C "${stage_root}" \
+            --sort=name \
+            --mtime="@${source_date_epoch}" \
+            --owner=0 --group=0 --numeric-owner \
+            --no-acls --no-xattrs --no-selinux \
+            -cf - "${TOP_DIR}" | gzip -9 -n > "${ARCHIVE}"
+
+          if [ ! -s "${ARCHIVE}" ]; then
+            echo "::error::generated binary archive ${ARCHIVE} is empty"
+            exit 1
+          fi
+
+          # Verify normalized 0/0 ownership, exact modes, exact entry list,
+          # zero path-traversal/dot entries, and zero xattr/ACL/SELinux headers
+          # BEFORE uploading to the draft release.
+          "${TAR_BIN}" --numeric-owner -tvzf "${ARCHIVE}" | python3 -c '
+          import sys, tarfile
+
+          top, archive = sys.argv[1], sys.argv[2]
+          expected = {
+              f"{top}/": "drwxr-xr-x",
+              f"{top}/LICENSE": "-rw-r--r--",
+              f"{top}/README.md": "-rw-r--r--",
+              f"{top}/uk-client": "-rwxr-xr-x",
+              f"{top}/uk-server": "-rwxr-xr-x",
+          }
+          lines = [line.rstrip("\r\n") for line in sys.stdin if line.strip()]
+          assert len(lines) == len(expected), f"expected {len(expected)} archive entries, got {len(lines)}: {lines}"
+          seen = set()
+          for line in lines:
+              parts = line.split()
+              assert len(parts) == 6, f"unexpected tar listing format (symlink/hardlink/whitespace?): {line!r}"
+              mode, owner_group, path = parts[0], parts[1], parts[5]
+              assert owner_group == "0/0", f"non-normalized owner/group {owner_group!r} on {path!r}"
+              assert path not in (".", "./") and not path.startswith("./") and not path.startswith("/"), f"unsafe archive entry: {path!r}"
+              assert ".." not in path.split("/"), f"path traversal entry: {path!r}"
+              assert path == top or path == top + "/" or path.startswith(top + "/"), f"entry outside {top}/: {path!r}"
+              norm_path = path if path != top else f"{top}/"
+              assert norm_path in expected, f"unexpected archive entry: {path!r}"
+              assert mode == expected[norm_path], f"unexpected mode {mode!r} on {path!r} (want {expected[norm_path]!r})"
+              seen.add(norm_path)
+          assert seen == set(expected), f"missing expected entries: {set(expected) - seen}"
+
+          with tarfile.open(archive, "r:gz") as tf:
+              members = tf.getmembers()
+              assert len(members) == len(expected), f"tarfile member count mismatch: {len(members)}"
+              for m in members:
+                  assert m.uid == 0 and m.gid == 0, f"non-zero uid/gid ({m.uid}/{m.gid}) on {m.name!r}"
+                  assert m.uname in ("", "root") and m.gname in ("", "root", "wheel"), f"non-root uname/gname ({m.uname!r}/{m.gname!r}) on {m.name!r}"
+                  assert m.isdir() or m.isreg(), f"unexpected non-regular member type on {m.name!r}"
+                  for k in m.pax_headers:
+                      kl = k.lower()
+                      assert not any(tok in kl for tok in ("xattr", "acl", "selinux", "appledouble")), f"unstripped PAX metadata {k!r} on {m.name!r}"
+          ' "${TOP_DIR}" "${ARCHIVE}"
+
+          verify_dir="${work_dir}/verify"
+          verify_strip_dir="${work_dir}/verify-strip"
+          mkdir -p "${verify_dir}" "${verify_strip_dir}"
+          chmod 0700 "${verify_dir}" "${verify_strip_dir}"
+          "${TAR_BIN}" -pxzf "${ARCHIVE}" -C "${verify_dir}"
+          "${TAR_BIN}" -pxzf "${ARCHIVE}" -C "${verify_strip_dir}" --strip-components=1
+          python3 -c '
+          import os, stat, sys
+          d1, d2, top = sys.argv[1], sys.argv[2], sys.argv[3]
+          for d in (d1, d2):
+              mode = stat.S_IMODE(os.stat(d).st_mode)
+              assert mode == 0o700, f"0700 extraction dir {d} mode clobbered to {oct(mode)}"
+          want_modes = {
+              "uk-server": 0o755,
+              "uk-client": 0o755,
+              "LICENSE": 0o644,
+              "README.md": 0o644,
+          }
+          for base in (os.path.join(d1, top), d2):
+              for req, want_mode in want_modes.items():
+                  p = os.path.join(base, req)
+                  assert os.path.isfile(p) and os.path.getsize(p) > 0, f"missing extracted file: {p}"
+                  got_mode = stat.S_IMODE(os.stat(p).st_mode)
+                  assert got_mode == want_mode, f"unexpected mode {oct(got_mode)} on {p} (want {oct(want_mode)})"
+          ' "${verify_dir}" "${verify_strip_dir}" "${TOP_DIR}"
+
+          digest="$(shasum -a 256 "${ARCHIVE}" | cut -d ' ' -f1)"
+          if ! printf '%s' "${digest}" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::unexpected sha256 digest format: ${digest}"
+            exit 1
+          fi
+          printf '%s  %s\n' "${digest}" "${ARCHIVE}" > "${CHECKSUM}"
+          shasum -a 256 -c "${CHECKSUM}" >/dev/null
+          echo "${KEY}=${digest}" >> "${GITHUB_OUTPUT}"
+      - name: Upload verified archive and checksum to draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          ARCHIVE: uncrowned-king-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          CHECKSUM: uncrowned-king-${{ github.ref_name }}-${{ matrix.target }}.sha256
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh release upload -R "${GITHUB_REPOSITORY}" --clobber "${TAG}" "${ARCHIVE}" "${CHECKSUM}"; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              sleep $((attempt * 5))
+            fi
+          done
+          echo "::error::failed to upload ${ARCHIVE} and ${CHECKSUM} to release ${TAG}"
+          exit 1
 
   sbom:
     name: SBOM (CycloneDX)
     needs: create-release
+    outputs:
+      digest: ${{ steps.generate.outputs.digest }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # upload SBOM archive to the GitHub release
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --locked --version 0.5.9
-      - name: Generate SBOM
+      - name: Generate SBOM and checksum
+        id: generate
         run: |
-          cargo cyclonedx --format json --all
-          mkdir -p sbom
-          find crates -name '*.cdx.json' -exec cp {} sbom/ \;
-          tar -czf "uncrowned-king-${GITHUB_REF_NAME}-sbom.tar.gz" -C sbom .
-      - name: Upload SBOM to release
-        run: gh release upload "${GITHUB_REF_NAME}" "uncrowned-king-${GITHUB_REF_NAME}-sbom.tar.gz"
+          set -euo pipefail
+          sbom_dir="uncrowned-king-${GITHUB_REF_NAME}-sbom"
+          rm -rf "${sbom_dir}"
+          mkdir -p "${sbom_dir}"
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo cyclonedx --format json --all --target "$target" --target-in-filename
+            for crate in uk-client uk-server uk-proto uk-auth uk-policy uk-stealth; do
+              file="crates/${crate}/${crate}_${target}.cdx.json"
+              jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$file" >/dev/null
+              cp "$file" "${sbom_dir}/"
+            done
+          done
+          sbom_count="$(find "${sbom_dir}" -maxdepth 1 -name '*.cdx.json' -size +0c | wc -l)"
+          if [ "${sbom_count}" -ne 24 ]; then
+            echo "::error::expected 24 non-empty *.cdx.json files, got ${sbom_count}"
+            exit 1
+          fi
+          chmod a-s,a-t,u=rwx,go=rx "${sbom_dir}"
+          chmod a-s,a-t,u=rw,go=r "${sbom_dir}"/*.cdx.json
+          archive="${sbom_dir}.tar.gz"
+          tar --sort=name \
+            --owner=0 --group=0 --numeric-owner \
+            --no-acls --no-xattrs --no-selinux \
+            -czf "${archive}" "${sbom_dir}"
+          if [ ! -s "${archive}" ]; then
+            echo "::error::generated SBOM archive ${archive} is empty"
+            exit 1
+          fi
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "${verify_dir}"' EXIT
+          chmod 0700 "${verify_dir}"
+          tar --numeric-owner -tvzf "${archive}" | python3 -c '
+          import sys
+          top = sys.argv[1]
+          lines = [line.rstrip("\r\n") for line in sys.stdin if line.strip()]
+          assert len(lines) == 25, f"expected 1 dir + 24 SBOM files, got {len(lines)}"
+          for line in lines:
+              parts = line.split()
+              owner_group = parts[1]
+              path = parts[-1]
+              assert owner_group == "0/0", f"non-normalized owner/group {owner_group!r} on {path!r}"
+              assert path not in (".", "./") and not path.startswith("./") and not path.startswith("/"), f"unsafe archive entry: {path!r}"
+              assert ".." not in path.split("/"), f"path traversal entry: {path!r}"
+              assert path == top or path == top + "/" or path.startswith(top + "/"), f"entry outside {top}/: {path!r}"
+          ' "${sbom_dir}"
+          tar -pxzf "${archive}" -C "${verify_dir}"
+          verify_mode="$(stat -c '%a' "${verify_dir}")"
+          if [ "${verify_mode}" != "700" ]; then
+            echo "::error::SBOM archive extraction clobbered 0700 directory mode to ${verify_mode}"
+            exit 1
+          fi
+          extracted_count="$(find "${verify_dir}/${sbom_dir}" -maxdepth 1 -name '*.cdx.json' -size +0c | wc -l)"
+          if [ "${extracted_count}" -ne 24 ]; then
+            echo "::error::expected 24 extracted SBOM files under ${sbom_dir}/, got ${extracted_count}"
+            exit 1
+          fi
+          sha256sum "${archive}" > "${archive}.sha256"
+          echo "digest=$(cut -d ' ' -f1 "${archive}.sha256")" >> "$GITHUB_OUTPUT"
+      - name: Upload SBOM and checksum to release
+        run: |
+          set -euo pipefail
+          archive="uncrowned-king-${GITHUB_REF_NAME}-sbom.tar.gz"
+          gh release upload -R "${GITHUB_REPOSITORY}" --clobber "${GITHUB_REF_NAME}" "${archive}" "${archive}.sha256"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
 
   containers:
-    name: Container images
+    name: Container images (digest push & sign)
     needs: create-release
     runs-on: ubuntu-latest
+    outputs:
+      server_digest: ${{ steps.server.outputs.digest }}
+      client_digest: ${{ steps.client.outputs.digest }}
+    permissions:
+      contents: read # checkout repository
+      packages: write # push images by digest and cosign signatures to GHCR
+      id-token: write # cosign keyless signing and provenance attestation
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
@@ -136,33 +560,273 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: sigstore/cosign-installer@d7543c93d881b35a8faa02e8e3605f69b7a1ce62 # v3.10.0
-      - name: Build and push server image
+      # Push strictly by immutable digest before signing or tagging so a failed
+      # binary/SBOM/client/cosign step never exposes mutable :vX.Y.Z or :latest
+      # tags in GHCR ahead of the final publish-release gate.
+      - name: Build and push server image by digest
         id: server
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           target: server
           platforms: linux/amd64,linux/arm64
-          push: true
           provenance: true
           sbom: true
-          tags: |
-            ${{ env.SERVER_IMAGE }}:${{ github.ref_name }}
-            ${{ env.SERVER_IMAGE }}:latest
-      - name: Build and push client image
+          outputs: type=image,name=${{ env.SERVER_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Build and push client image by digest
         id: client
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           target: client
           platforms: linux/amd64,linux/arm64
-          push: true
           provenance: true
           sbom: true
-          tags: |
-            ${{ env.CLIENT_IMAGE }}:${{ github.ref_name }}
-            ${{ env.CLIENT_IMAGE }}:latest
-      - name: Sign images (keyless)
+          outputs: type=image,name=${{ env.CLIENT_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Sign images (keyless, index and platform manifests)
         run: |
-          cosign sign --yes "${SERVER_IMAGE}@${{ steps.server.outputs.digest }}"
-          cosign sign --yes "${CLIENT_IMAGE}@${{ steps.client.outputs.digest }}"
+          set -euo pipefail
+          sign_multiarch_image() {
+            local image="$1"
+            local index_digest="$2"
+            if ! printf '%s' "${index_digest}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+              echo "::error::Invalid image index digest for ${image}: ${index_digest}"
+              exit 1
+            fi
+            cosign sign --yes "${image}@${index_digest}"
+            local raw_index
+            raw_index="$(docker buildx imagetools inspect --raw "${image}@${index_digest}")"
+            local platform_rows
+            platform_rows="$(
+              printf '%s' "${raw_index}" | jq -r '
+                [ (.manifests // [])[]
+                  | select(
+                      ((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                      and ((.platform.os // "unknown") != "unknown")
+                      and ((.platform.architecture // "unknown") != "unknown")
+                    )
+                  | "\(.platform.os)/\(.platform.architecture)=\(.digest)"
+                ] | .[]
+              '
+            )"
+            local req_plat
+            for req_plat in linux/amd64 linux/arm64; do
+              if ! printf '%s\n' "${platform_rows}" | grep -Eq "^${req_plat}=sha256:[0-9a-f]{64}$"; then
+                echo "::error::OCI index ${image}@${index_digest} is missing required platform manifest ${req_plat}"
+                printf '%s\n' "${platform_rows}"
+                exit 1
+              fi
+            done
+            local plat child_digest
+            while IFS='=' read -r plat child_digest; do
+              [ -n "${plat}" ] || continue
+              if ! printf '%s' "${child_digest}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+                echo "::error::Invalid platform manifest digest for ${image} (${plat}): ${child_digest}"
+                exit 1
+              fi
+              echo "Signing ${image} (${plat}) @ ${child_digest}"
+              cosign sign --yes "${image}@${child_digest}"
+            done <<< "${platform_rows}"
+          }
+          sign_multiarch_image "${SERVER_IMAGE}" "${{ steps.server.outputs.digest }}"
+          sign_multiarch_image "${CLIENT_IMAGE}" "${{ steps.client.outputs.digest }}"
+
+  publish-release:
+    concurrency:
+      group: uk-production-release-promotion
+      cancel-in-progress: false
+    name: Publish GitHub release and container tags
+    needs:
+      - create-release
+      - binaries
+      - sbom
+      - containers
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # verify uploaded draft assets and publish the release
+      packages: write # verify signatures and publish signed GHCR image tags after all jobs succeed
+      id-token: write # sign the release manifest with this workflow's OIDC identity
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: sigstore/cosign-installer@d7543c93d881b35a8faa02e8e3605f69b7a1ce62 # v3.10.0
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify draft release assets, signatures, and tag signed images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          SERVER_DIGEST: ${{ needs.containers.outputs.server_digest }}
+          CLIENT_DIGEST: ${{ needs.containers.outputs.client_digest }}
+          ARCHIVE_DIGESTS: ${{ toJSON(needs.binaries.outputs) }}
+          SBOM_DIGEST: ${{ needs.sbom.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          expected_oidc_issuer="https://token.actions.githubusercontent.com"
+          expected_cert_identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}"
+
+          if ! printf '%s' "${SERVER_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::Invalid or missing server image digest: ${SERVER_DIGEST}"
+            exit 1
+          fi
+          if ! printf '%s' "${CLIENT_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::Invalid or missing client image digest: ${CLIENT_DIGEST}"
+            exit 1
+          fi
+          release_json="$(gh release view -R "${GITHUB_REPOSITORY}" "${tag}" --json isDraft,assets)"
+          if ! printf '%s\n' "${release_json}" | jq -e --arg tag "${tag}" '
+              .isDraft == true
+              and ([ .assets[] | select((.size // 0) > 0) | .name ] as $names |
+                ($names | index("uncrowned-king-\($tag)-sbom.tar.gz") != null)
+                and ($names | index("uncrowned-king-\($tag)-sbom.tar.gz.sha256") != null)
+                and (["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-apple-darwin", "aarch64-apple-darwin"]
+                  | all(. as $t |
+                      ($names | any(startswith("uncrowned-king-\($tag)-\($t).") and (endswith(".sha256") | not)))
+                      and ($names | any(startswith("uncrowned-king-\($tag)-\($t).") and endswith(".sha256")))
+                    ))
+              )
+            ' >/dev/null; then
+            echo "::error::Draft release ${tag} is missing expected non-empty binary/checksum/SBOM assets:"
+            printf '%s\n' "${release_json}" | jq -r '.assets[] | "\(.name) (size=\(.size // 0))"'
+            exit 1
+          fi
+
+          # Pre-flight before pushing ANY mutable tag: verify keyless Cosign
+          # signatures on the top-level OCI index AND every platform child
+          # manifest, and confirm via `--dry-run` that `imagetools create
+          # --prefer-index=false` preserves the exact signed index digest.
+          verify_and_preflight_image() {
+            local image="$1"
+            local index_digest="$2"
+            echo "Verifying Cosign signature on ${image}@${index_digest}"
+            cosign verify \
+              --certificate-identity "${expected_cert_identity}" \
+              --certificate-oidc-issuer "${expected_oidc_issuer}" \
+              "${image}@${index_digest}" >/dev/null
+
+            local raw_index
+            raw_index="$(docker buildx imagetools inspect --raw "${image}@${index_digest}")"
+            local platform_rows
+            platform_rows="$(
+              printf '%s' "${raw_index}" | jq -r '
+                [ (.manifests // [])[]
+                  | select(
+                      ((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                      and ((.platform.os // "unknown") != "unknown")
+                      and ((.platform.architecture // "unknown") != "unknown")
+                    )
+                  | "\(.platform.os)/\(.platform.architecture)=\(.digest)"
+                ] | .[]
+              '
+            )"
+            local req_plat
+            for req_plat in linux/amd64 linux/arm64; do
+              if ! printf '%s\n' "${platform_rows}" | grep -Eq "^${req_plat}=sha256:[0-9a-f]{64}$"; then
+                echo "::error::OCI index ${image}@${index_digest} is missing required platform manifest ${req_plat}"
+                exit 1
+              fi
+            done
+            local plat child_digest
+            while IFS='=' read -r plat child_digest; do
+              [ -n "${plat}" ] || continue
+              echo "Verifying Cosign signature on ${image} (${plat}) @ ${child_digest}"
+              cosign verify \
+                --certificate-identity "${expected_cert_identity}" \
+                --certificate-oidc-issuer "${expected_oidc_issuer}" \
+                "${image}@${child_digest}" >/dev/null
+            done <<< "${platform_rows}"
+
+            local dry_digest
+            dry_digest="$(
+              docker buildx imagetools create --dry-run --prefer-index=false \
+                --tag "${image}:${tag}" "${image}@${index_digest}" \
+                | python3 -c 'import hashlib, sys; b = sys.stdin.buffer.read(); b = b[:-1] if b.endswith(b"\n") else b; print("sha256:" + hashlib.sha256(b).hexdigest())'
+            )"
+            if [ "${dry_digest}" != "${index_digest}" ]; then
+              echo "::error::Pre-flight dry-run digest (${dry_digest}) for ${image}:${tag} drifted from signed digest (${index_digest}); aborting before pushing any tag"
+              exit 1
+            fi
+          }
+
+          verify_and_preflight_image "${SERVER_IMAGE}" "${SERVER_DIGEST}"
+          verify_and_preflight_image "${CLIENT_IMAGE}" "${CLIENT_DIGEST}"
+
+          assets="$(mktemp -d)"
+          trap 'rm -rf "$assets"' EXIT
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin sbom; do
+            base="uncrowned-king-${tag}-${target}"
+            archive="${base}.tar.gz"
+            checksum="${base}.sha256"
+            if [ "$target" = sbom ]; then checksum="${archive}.sha256"; fi
+            gh release download "$tag" --dir "$assets" --pattern "$archive" --pattern "$checksum"
+            (cd "$assets" && sha256sum "$archive" | cmp - "$checksum")
+            case "$target" in
+              x86_64-unknown-linux-musl) key=linux_x64 ;;
+              aarch64-unknown-linux-musl) key=linux_arm64 ;;
+              x86_64-apple-darwin) key=mac_x64 ;;
+              aarch64-apple-darwin) key=mac_arm64 ;;
+              sbom) key=sbom ;;
+            esac
+            expected="$SBOM_DIGEST"
+            if [ "$key" != sbom ]; then expected="$(jq -er --arg key "$key" '.[$key]' <<< "$ARCHIVE_DIGESTS")"; fi
+            (cd "$assets" && printf '%s  %s\n' "$expected" "$archive" | sha256sum --check --strict -)
+          done
+
+          # Only advance :latest when this tag is the highest stable semver tag
+          # (prevents maintenance-branch patch releases like v1.x from clobbering
+          # a newer v2.x :latest tag).
+          highest_stable="$(
+            { echo "$tag"; gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name'; } \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1
+          )"
+
+          push_and_verify_tag() {
+            local image="$1"
+            local index_digest="$2"
+            local target_tag="$3"
+            docker buildx imagetools create --prefer-index=false \
+              --tag "${image}:${target_tag}" \
+              "${image}@${index_digest}"
+            local published_digest
+            published_digest="$(docker buildx imagetools inspect "${image}:${target_tag}" --format '{{json .Manifest}}' | jq -er '.digest')"
+            if [ "${published_digest}" != "${index_digest}" ]; then
+              echo "::error::Published ${image}:${target_tag} digest (${published_digest}) drifted from cosign-signed digest (${index_digest}); aborting release publish"
+              exit 1
+            fi
+          }
+
+          # Phase 1: sign, verify, and attach release-manifest.json to the draft
+          # release BEFORE publishing any mutable GHCR image tags, so a signing
+          # or upload failure never exposes :vX.Y.Z tags without a signed manifest.
+          archives="$(cd "$assets" && sha256sum -- *.tar.gz | jq -Rn '[inputs | split("  ") | {name:.[1],sha256:.[0]}]')"
+          jq -n --arg tag "$tag" --arg server "${SERVER_IMAGE}@${SERVER_DIGEST}" --arg client "${CLIENT_IMAGE}@${CLIENT_DIGEST}" --argjson archives "$archives" '{tag:$tag,server:$server,client:$client,archives:$archives}' > release-manifest.json
+          cosign sign-blob --yes --bundle release-manifest.sigstore.json release-manifest.json
+          cosign verify-blob --bundle release-manifest.sigstore.json --certificate-identity "$expected_cert_identity" --certificate-oidc-issuer "$expected_oidc_issuer" release-manifest.json
+          gh release upload "$tag" release-manifest.json release-manifest.sigstore.json --clobber
+
+          # Phase 2: publish immutable-versioned :vX.Y.Z tags for both images.
+          push_and_verify_tag "${SERVER_IMAGE}" "${SERVER_DIGEST}" "${tag}"
+          push_and_verify_tag "${CLIENT_IMAGE}" "${CLIENT_DIGEST}" "${tag}"
+
+          # Phase 3: advance :latest only after both :vX.Y.Z tags are verified.
+          if [ "${tag}" = "${highest_stable}" ]; then
+            echo "Tag ${tag} is highest stable semver (${highest_stable}); advancing :latest for server and client"
+            push_and_verify_tag "${SERVER_IMAGE}" "${SERVER_DIGEST}" "latest"
+            push_and_verify_tag "${CLIENT_IMAGE}" "${CLIENT_DIGEST}" "latest"
+          else
+            echo "Tag ${tag} is not highest stable semver (highest=${highest_stable}); preserving existing :latest"
+          fi
+
+          # Phase 4: flip the GitHub release from draft to published last.
+          gh release edit -R "${GITHUB_REPOSITORY}" "${tag}" --draft=false
+          echo "Verified signatures and published release ${tag} and signed container tags"

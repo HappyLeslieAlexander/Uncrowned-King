@@ -16,15 +16,19 @@ CLIENT_IMAGE="${CLIENT_IMAGE:-uncrowned-king-client:ci}"
 BUSYBOX=busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
 SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 WORK="$(mktemp -d)"
-NET=uk-smoke-$$
-trap 'docker rm -f uk-target uk-server uk-client >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+RUN_ID="$$-$(date +%s)-${RANDOM:-0}"
+NET="uk-smoke-${RUN_ID}"
+TARGET_CTR="uk-target-${RUN_ID}"
+SERVER_CTR="uk-server-${RUN_ID}"
+CLIENT_CTR="uk-client-${RUN_ID}"
+trap 'docker rm -f "$TARGET_CTR" "$SERVER_CTR" "$CLIENT_CTR" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
 
 docker network create "$NET" >/dev/null
 
 # --- target -------------------------------------------------------------------
 mkdir "$WORK/www"
 echo "uk-docker-smoke-ok" > "$WORK/www/index.html"
-docker run -d --name uk-target --network "$NET" \
+docker run -d --name "$TARGET_CTR" --network-alias uk-target --network "$NET" \
     -v "$WORK/www:/www:ro" "$BUSYBOX" httpd -f -p 8080 -h /www >/dev/null
 
 # --- TLS material + configs ---------------------------------------------------
@@ -95,27 +99,39 @@ docker run --rm --user "$RUN_UID" \
     "$CLIENT_IMAGE" --config /etc/uncrowned-king/client.toml config-check >/dev/null
 
 # --- run the relay ------------------------------------------------------------
-docker run -d --name uk-server --network "$NET" --user "$RUN_UID" \
+docker run -d --name "$SERVER_CTR" --network-alias uk-server --network "$NET" --user "$RUN_UID" \
     -v "$WORK/server:/etc/uncrowned-king:ro" \
     "$SERVER_IMAGE" >/dev/null
-docker run -d --name uk-client --network "$NET" --user "$RUN_UID" \
+docker run -d --name "$CLIENT_CTR" --network "$NET" --user "$RUN_UID" \
     -v "$WORK/client:/etc/uncrowned-king:ro" \
-    -p 127.0.0.1:11080:1080 \
+    -p 127.0.0.1::1080 \
     "$CLIENT_IMAGE" --config /etc/uncrowned-king/client.toml socks5 \
     --listen 0.0.0.0:1080 --allow-non-loopback >/dev/null
+
+SOCKS_ADDR="$(docker port "$CLIENT_CTR" 1080/tcp 2>/dev/null | head -n 1 || true)"
+if [ -z "$SOCKS_ADDR" ]; then
+    echo "failed to determine mapped host SOCKS5 port for $CLIENT_CTR:" >&2
+    docker logs "$CLIENT_CTR" 2>&1 | tail -20 >&2 || true
+    exit 1
+fi
 
 # Poll until a SOCKS request round-trips (server TLS accept + carrier auth +
 # flow open all happen on the first request).
 deadline=$((SECONDS + 60))
 body=""
 while [ $SECONDS -lt $deadline ]; do
-    if body="$(curl -s --max-time 5 --socks5-hostname 127.0.0.1:11080 \
+    if body="$(curl -s --max-time 5 --socks5-hostname "$SOCKS_ADDR" \
             http://uk-target:8080/ 2>/dev/null)"; then
         [ "$body" = "uk-docker-smoke-ok" ] && break
     fi
-    if ! docker ps --format '{{.Names}}' | grep -q '^uk-server$'; then
-        echo "uk-server container exited:" >&2
-        docker logs uk-server 2>&1 | tail -20 >&2 || true
+    if ! docker ps --format '{{.Names}}' | grep -Fxq "$SERVER_CTR"; then
+        echo "uk-server container ($SERVER_CTR) exited:" >&2
+        docker logs "$SERVER_CTR" 2>&1 | tail -20 >&2 || true
+        exit 1
+    fi
+    if ! docker ps --format '{{.Names}}' | grep -Fxq "$CLIENT_CTR"; then
+        echo "uk-client container ($CLIENT_CTR) exited:" >&2
+        docker logs "$CLIENT_CTR" 2>&1 | tail -20 >&2 || true
         exit 1
     fi
     sleep 1
@@ -123,8 +139,8 @@ done
 
 if [ "$body" != "uk-docker-smoke-ok" ]; then
     echo "SOCKS request through the Docker relay failed (last body: '$body')" >&2
-    docker logs uk-server 2>&1 | tail -20 >&2 || true
-    docker logs uk-client 2>&1 | tail -20 >&2 || true
+    docker logs "$SERVER_CTR" 2>&1 | tail -20 >&2 || true
+    docker logs "$CLIENT_CTR" 2>&1 | tail -20 >&2 || true
     exit 1
 fi
 

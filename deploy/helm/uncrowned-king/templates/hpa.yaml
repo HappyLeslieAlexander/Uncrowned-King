@@ -1,8 +1,33 @@
-{{- if and .Values.server.enabled .Values.server.autoscaling.enabled }}
+{{- include "uncrowned-king.validate_chart_toggles" . }}
+{{- if and (kindIs "map" .Values.server) .Values.server.enabled (kindIs "map" .Values.server.autoscaling) .Values.server.autoscaling.enabled }}
+{{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.server.autoscaling.minReplicas "where" "server.autoscaling.minReplicas") }}
+{{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.server.autoscaling.maxReplicas "where" "server.autoscaling.maxReplicas") }}
+{{- $minReplicas := int64 .Values.server.autoscaling.minReplicas }}
+{{- $maxReplicas := int64 .Values.server.autoscaling.maxReplicas }}
+{{- if lt $minReplicas 1 }}
+{{- fail (printf "server.autoscaling.minReplicas must be >= 1 (got %d)" $minReplicas) }}
+{{- end }}
+{{- if lt $maxReplicas 1 }}
+{{- fail (printf "server.autoscaling.maxReplicas must be >= 1 (got %d)" $maxReplicas) }}
+{{- end }}
+{{- if gt $minReplicas $maxReplicas }}
+{{- fail (printf "server.autoscaling.minReplicas (%d) must be <= server.autoscaling.maxReplicas (%d)" $minReplicas $maxReplicas) }}
+{{- end }}
+{{- $hasCpuTarget := and (hasKey .Values.server.autoscaling "targetCPUUtilizationPercentage") (not (kindIs "invalid" .Values.server.autoscaling.targetCPUUtilizationPercentage)) }}
+{{- if $hasCpuTarget }}
+{{- include "uncrowned-king.validate_percentage_int" (dict "value" .Values.server.autoscaling.targetCPUUtilizationPercentage "where" "server.autoscaling.targetCPUUtilizationPercentage") }}
+{{- end }}
+{{- $hasMemTarget := and (hasKey .Values.server.autoscaling "targetMemoryUtilizationPercentage") (not (kindIs "invalid" .Values.server.autoscaling.targetMemoryUtilizationPercentage)) }}
+{{- if $hasMemTarget }}
+{{- include "uncrowned-king.validate_percentage_int" (dict "value" .Values.server.autoscaling.targetMemoryUtilizationPercentage "where" "server.autoscaling.targetMemoryUtilizationPercentage") }}
+{{- end }}
+{{- if not (or $hasCpuTarget $hasMemTarget) }}
+{{- fail "server.autoscaling requires at least one of targetCPUUtilizationPercentage or targetMemoryUtilizationPercentage" }}
+{{- end }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: {{ include "uncrowned-king.server.fullname" . }}
+  name: {{ include "uncrowned-king.server.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
     app.kubernetes.io/component: server
@@ -10,24 +35,24 @@ spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: {{ include "uncrowned-king.server.fullname" . }}
-  minReplicas: {{ .Values.server.autoscaling.minReplicas }}
-  maxReplicas: {{ .Values.server.autoscaling.maxReplicas }}
+    name: {{ include "uncrowned-king.server.fullname" . | quote }}
+  minReplicas: {{ $minReplicas }}
+  maxReplicas: {{ $maxReplicas }}
   metrics:
-    {{- if .Values.server.autoscaling.targetCPUUtilizationPercentage }}
+    {{- if $hasCpuTarget }}
     - type: Resource
       resource:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: {{ .Values.server.autoscaling.targetCPUUtilizationPercentage }}
+          averageUtilization: {{ int64 .Values.server.autoscaling.targetCPUUtilizationPercentage }}
     {{- end }}
-    {{- if .Values.server.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- if $hasMemTarget }}
     - type: Resource
       resource:
         name: memory
         target:
           type: Utilization
-          averageUtilization: {{ .Values.server.autoscaling.targetMemoryUtilizationPercentage }}
+          averageUtilization: {{ int64 .Values.server.autoscaling.targetMemoryUtilizationPercentage }}
     {{- end }}
 {{- end }}

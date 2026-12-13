@@ -8,25 +8,25 @@ description: Multi-step runbook for releasing Uncrowned King versions with atomi
 Follow this workflow whenever cutting a new release (e.g., `v1.0.2` or `v1.1.0`).
 
 ## 1. Pre-Release Verification Gates
-Before bumping any versions, verify the entire test suite and linters pass:
+Before bumping any versions, verify the entire test suite, linters, dual-workspace supply-chain audits, Helm checks, and sequential E2E gates pass:
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all --check
+cargo check --workspace --locked
+cargo +1.85.0 check --workspace --locked
+cargo +1.85.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
-cargo deny check
-cargo audit
-helm lint deploy/helm/uncrowned-king
-# Assert Helm fail-closed behavior on placeholder credentials
-helm template test deploy/helm/uncrowned-king \
-  --set server.existingTlsSecret=dummy 2>&1 | grep -q "placeholder or empty credential secret found"
-helm template test deploy/helm/uncrowned-king \
-  --set server.existingTlsSecret=my-tls \
-  --set "server.credentials[0].id=server-id" \
-  --set "server.credentials[0].secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
-  --set client.enabled=true \
-  --set client.existingCaSecret=my-ca 2>&1 | grep -q "placeholder or empty credential secret found in client.config.secret"
+for dir in . crates/uk-proto/fuzz; do
+  cargo deny --locked --config deny.toml --manifest-path "$dir/Cargo.toml" check
+  cargo audit --file "$dir/Cargo.lock"
+done
+helm lint deploy/helm/uncrowned-king --values deploy/helm/uncrowned-king/ci-values.yaml --strict
+# Run binary build, Helm config-check, curl interop, and 193-test E2E strictly sequentially
+cargo build --locked --bin uk-server --bin uk-client
+./scripts/helm-config-check.sh target/debug
 ./scripts/interop-curl.sh
+python3 scripts/e2e_hardening/run_e2e.py --tier all --bin-dir target/debug
 ```
 
 ## 2. Multi-File Version Synchronization
@@ -85,4 +85,4 @@ Monitor the GitHub Actions release workflow:
 gh run list --limit 3
 gh release view vX.Y.Z
 ```
-Ensure that CycloneDX SBOM, cross-platform binaries, and container images are generated and attached.
+Ensure that the CycloneDX SBOM, 4-platform static binaries and SHA-256 checksums, Sigstore-signed `release-manifest.json` + `release-manifest.sigstore.json`, and Cosign-signed multi-arch container images (index + platform child manifests verified, advancing `:latest` only when the tag is the highest stable semver) are generated and attached.

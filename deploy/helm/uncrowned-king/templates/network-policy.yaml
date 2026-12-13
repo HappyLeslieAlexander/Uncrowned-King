@@ -1,8 +1,164 @@
-{{- if and .Values.server.enabled .Values.networkPolicy.enabled }}
+{{- include "uncrowned-king.validate_chart_toggles" . }}
+{{- $serverEnabled := and (kindIs "map" .Values.server) .Values.server.enabled }}
+{{- $clientEnabled := and (kindIs "map" .Values.client) .Values.client.enabled }}
+{{- $npEnabled := and (kindIs "map" .Values.networkPolicy) .Values.networkPolicy.enabled }}
+{{- if and $serverEnabled $npEnabled }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.config.quic_listen "where" "server.config.quic_listen") }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.config.observability_listen "where" "server.config.observability_listen") }}
+{{- end }}
+{{- if and $clientEnabled $npEnabled }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.client.config.observability_listen "where" "client.config.observability_listen") }}
+{{- end }}
+{{- $serverStealthEnabled := and $serverEnabled (kindIs "map" .Values.server.config) (kindIs "map" .Values.server.config.stealth) (not (empty .Values.server.config.stealth)) }}
+{{- $serverQuicEnabled := and $serverEnabled (not $serverStealthEnabled) (kindIs "map" .Values.server.config) (not (empty (trim (toString (.Values.server.config.quic_listen | default ""))))) }}
+{{- $serverObsEnabled := and $serverEnabled (kindIs "map" .Values.server.config) (not (empty (trim (toString (.Values.server.config.observability_listen | default ""))))) }}
+{{- $clientObsEnabled := and $clientEnabled (kindIs "map" .Values.client.config) (not (empty (trim (toString (.Values.client.config.observability_listen | default ""))))) }}
+{{- $npTlsPort := 443 }}
+{{- $npTlsTargetPort := 8443 }}
+{{- $npQuicPort := 443 }}
+{{- $npQuicTargetPort := 8443 }}
+{{- $npServerMetricsPort := 9090 }}
+{{- $npClientSocksPort := 1080 }}
+{{- $npClientMetricsPort := 9091 }}
+{{- $npClientExposure := "local" }}
+{{- if and $serverEnabled $npEnabled }}
+{{- if and (kindIs "map" .Values.server.service) (kindIs "map" .Values.server.service.ports) (kindIs "map" .Values.server.service.ports.tls) (hasKey .Values.server.service.ports.tls "port") (not (kindIs "invalid" .Values.server.service.ports.tls.port)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.tls.port "where" "server.service.ports.tls.port") }}
+{{- $npTlsPort = int64 .Values.server.service.ports.tls.port }}
+{{- end }}
+{{- if and (kindIs "map" .Values.server.service) (kindIs "map" .Values.server.service.ports) (kindIs "map" .Values.server.service.ports.tls) (hasKey .Values.server.service.ports.tls "targetPort") (not (kindIs "invalid" .Values.server.service.ports.tls.targetPort)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.tls.targetPort "where" "server.service.ports.tls.targetPort") }}
+{{- $npTlsTargetPort = int64 .Values.server.service.ports.tls.targetPort }}
+{{- end }}
+{{- if $serverQuicEnabled }}
+{{- if and (kindIs "map" .Values.server.service) (kindIs "map" .Values.server.service.ports) (kindIs "map" .Values.server.service.ports.quic) (hasKey .Values.server.service.ports.quic "port") (not (kindIs "invalid" .Values.server.service.ports.quic.port)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.quic.port "where" "server.service.ports.quic.port") }}
+{{- $npQuicPort = int64 .Values.server.service.ports.quic.port }}
+{{- end }}
+{{- if and (kindIs "map" .Values.server.service) (kindIs "map" .Values.server.service.ports) (kindIs "map" .Values.server.service.ports.quic) (hasKey .Values.server.service.ports.quic "targetPort") (not (kindIs "invalid" .Values.server.service.ports.quic.targetPort)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.quic.targetPort "where" "server.service.ports.quic.targetPort") }}
+{{- $npQuicTargetPort = int64 .Values.server.service.ports.quic.targetPort }}
+{{- end }}
+{{- end }}
+{{- if and $serverObsEnabled (kindIs "map" .Values.server.metricsService) (hasKey .Values.server.metricsService "targetPort") (not (kindIs "invalid" .Values.server.metricsService.targetPort)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.metricsService.targetPort "where" "server.metricsService.targetPort") }}
+{{- $npServerMetricsPort = int64 .Values.server.metricsService.targetPort }}
+{{- end }}
+{{- end }}
+{{- if and $clientEnabled $npEnabled }}
+{{- if and (kindIs "map" .Values.client.socks5) (hasKey .Values.client.socks5 "exposure") (not (kindIs "invalid" .Values.client.socks5.exposure)) }}
+{{- $npClientExposure = .Values.client.socks5.exposure }}
+{{- end }}
+{{- if or (not (kindIs "string" $npClientExposure)) (not (has $npClientExposure (list "local" "cluster"))) }}
+{{- fail (printf "client.socks5.exposure must be 'local' or 'cluster', got %q" (toString $npClientExposure)) }}
+{{- end }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.client.socks5.port "where" "client.socks5.port") }}
+{{- $npClientSocksPort = int64 .Values.client.socks5.port }}
+{{- if $clientObsEnabled }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.client.metrics.port "where" "client.metrics.port") }}
+{{- $npClientMetricsPort = int64 .Values.client.metrics.port }}
+{{- end }}
+{{- if and (kindIs "map" .Values.client.socks5) (hasKey .Values.client.socks5 "allowedNamespaces") (not (kindIs "invalid" .Values.client.socks5.allowedNamespaces)) }}
+{{- if not (kindIs "slice" .Values.client.socks5.allowedNamespaces) }}
+{{- fail "Configuration error: client.socks5.allowedNamespaces must be a list of namespace strings" }}
+{{- end }}
+{{- range $nsIdx, $ns := .Values.client.socks5.allowedNamespaces }}
+{{- include "uncrowned-king.validate_dns_label" (dict "value" $ns "where" (printf "client.socks5.allowedNamespaces[%d]" $nsIdx)) }}
+{{- if gt (len $ns) 63 }}
+{{- fail (printf "Configuration error: client.socks5.allowedNamespaces[%d] must be at most 63 characters" $nsIdx) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (kindIs "map" .Values.client.socks5) (hasKey .Values.client.socks5 "allowedPods") (not (kindIs "invalid" .Values.client.socks5.allowedPods)) }}
+{{- if not (kindIs "map" .Values.client.socks5.allowedPods) }}
+{{- fail (printf "Configuration error: client.socks5.allowedPods must be a map of string label key/value pairs (got %s)" (kindOf .Values.client.socks5.allowedPods)) }}
+{{- end }}
+{{- range $pk, $pv := .Values.client.socks5.allowedPods }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" $pk "where" (printf "client.socks5.allowedPods key %q" $pk)) }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" $pv "where" (printf "client.socks5.allowedPods.%s" $pk)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and $npEnabled (hasKey .Values.networkPolicy "prometheusNamespace") (not (kindIs "invalid" .Values.networkPolicy.prometheusNamespace)) }}
+{{- if not (kindIs "string" .Values.networkPolicy.prometheusNamespace) }}
+{{- fail (printf "Configuration error: networkPolicy.prometheusNamespace must be a string (got %s)" (kindOf .Values.networkPolicy.prometheusNamespace)) }}
+{{- end }}
+{{- if ne .Values.networkPolicy.prometheusNamespace "" }}
+{{- include "uncrowned-king.validate_dns_label" (dict "value" .Values.networkPolicy.prometheusNamespace "where" "networkPolicy.prometheusNamespace") }}
+{{- if gt (len .Values.networkPolicy.prometheusNamespace) 63 }}
+{{- fail "Configuration error: networkPolicy.prometheusNamespace must be at most 63 characters" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and $npEnabled (hasKey .Values.networkPolicy "dnsNamespace") (not (kindIs "invalid" .Values.networkPolicy.dnsNamespace)) }}
+{{- if not (kindIs "string" .Values.networkPolicy.dnsNamespace) }}
+{{- fail (printf "Configuration error: networkPolicy.dnsNamespace must be a string (got %s)" (kindOf .Values.networkPolicy.dnsNamespace)) }}
+{{- end }}
+{{- if ne .Values.networkPolicy.dnsNamespace "" }}
+{{- include "uncrowned-king.validate_dns_label" (dict "value" .Values.networkPolicy.dnsNamespace "where" "networkPolicy.dnsNamespace") }}
+{{- if gt (len .Values.networkPolicy.dnsNamespace) 63 }}
+{{- fail "Configuration error: networkPolicy.dnsNamespace must be at most 63 characters" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and $npEnabled (hasKey .Values.networkPolicy "dnsIpBlocks") (not (kindIs "invalid" .Values.networkPolicy.dnsIpBlocks)) }}
+{{- if not (kindIs "slice" .Values.networkPolicy.dnsIpBlocks) }}
+{{- fail "Configuration error: networkPolicy.dnsIpBlocks must be a list of CIDR strings" }}
+{{- end }}
+{{- range $dIdx, $cidr := .Values.networkPolicy.dnsIpBlocks }}
+{{- include "uncrowned-king.validate_cidr" (dict "value" $cidr "where" (printf "networkPolicy.dnsIpBlocks[%d]" $dIdx)) }}
+{{- end }}
+{{- end }}
+{{- if and $clientEnabled $npEnabled (hasKey .Values.networkPolicy "clientCarrierEgress") (not (kindIs "invalid" .Values.networkPolicy.clientCarrierEgress)) }}
+{{- if not (kindIs "slice" .Values.networkPolicy.clientCarrierEgress) }}
+{{- fail "Configuration error: networkPolicy.clientCarrierEgress must be a list of {cidr, port, protocol} objects" }}
+{{- end }}
+{{- $knownCarrierEgressFields := list "cidr" "port" "protocol" "except" }}
+{{- range $eIdx, $entry := .Values.networkPolicy.clientCarrierEgress }}
+{{- if not (kindIs "map" $entry) }}
+{{- fail "Configuration error: each networkPolicy.clientCarrierEgress entry must be a map with cidr (and optional port/protocol/except)" }}
+{{- end }}
+{{- range $ek, $ev := $entry }}
+{{- if not (has $ek $knownCarrierEgressFields) }}
+{{- fail (printf "Configuration error: unknown networkPolicy.clientCarrierEgress[%d] field %q (known fields: %s); refusing to silently ignore it" $eIdx $ek (join ", " $knownCarrierEgressFields)) }}
+{{- end }}
+{{- end }}
+{{- if or (not (hasKey $entry "cidr")) (kindIs "invalid" $entry.cidr) (and (kindIs "string" $entry.cidr) (empty (trim $entry.cidr))) }}
+{{- fail "Configuration error: each networkPolicy.clientCarrierEgress entry must specify a non-empty cidr" }}
+{{- end }}
+{{- include "uncrowned-king.validate_cidr" (dict "value" $entry.cidr "where" (printf "networkPolicy.clientCarrierEgress[%d].cidr" $eIdx)) }}
+{{- if and (hasKey $entry "protocol") (not (kindIs "invalid" $entry.protocol)) }}
+{{- if not (kindIs "string" $entry.protocol) }}
+{{- fail (printf "Configuration error: networkPolicy.clientCarrierEgress[%d].protocol must be a string (got %s)" $eIdx (kindOf $entry.protocol)) }}
+{{- end }}
+{{- $proto := upper $entry.protocol }}
+{{- if not (has $proto (list "TCP" "UDP")) }}
+{{- fail (printf "Configuration error: networkPolicy.clientCarrierEgress protocol %q must be TCP or UDP" $proto) }}
+{{- end }}
+{{- end }}
+{{- if and (hasKey $entry "port") (not (kindIs "invalid" $entry.port)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" $entry.port "where" "networkPolicy.clientCarrierEgress[].port") }}
+{{- end }}
+{{- if and (hasKey $entry "except") (not (kindIs "invalid" $entry.except)) }}
+{{- if not (kindIs "slice" $entry.except) }}
+{{- fail "Configuration error: networkPolicy.clientCarrierEgress except must be a list of CIDR strings" }}
+{{- end }}
+{{- range $exIdx, $ex := $entry.except }}
+{{- include "uncrowned-king.validate_cidr" (dict "value" $ex "where" (printf "networkPolicy.clientCarrierEgress[%d].except[%d]" $eIdx $exIdx)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (not $serverEnabled) $clientEnabled $npEnabled }}
+{{- if empty .Values.networkPolicy.clientCarrierEgress }}
+{{- fail "Configuration error: networkPolicy.clientCarrierEgress must be configured with at least one carrier egress rule when server.enabled=false, client.enabled=true, and networkPolicy.enabled=true (otherwise outbound carrier traffic is blackholed)" }}
+{{- end }}
+{{- end }}
+{{- if and $serverEnabled $npEnabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "uncrowned-king.server.fullname" . }}
+  name: {{ include "uncrowned-king.server.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
 spec:
@@ -13,12 +169,15 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # Allow incoming client carrier connections on TLS and QUIC ports
+    # Allow incoming client carrier connections on TLS (and QUIC when enabled) ports
     - ports:
         - protocol: TCP
-          port: {{ .Values.server.service.ports.tls.targetPort | default 8443 }}
+          port: {{ $npTlsTargetPort }}
+        {{- if $serverQuicEnabled }}
         - protocol: UDP
-          port: {{ .Values.server.service.ports.quic.targetPort | default 8443 }}
+          port: {{ $npQuicTargetPort }}
+        {{- end }}
+    {{- if $serverObsEnabled }}
     # Allow metrics scraping from Prometheus. Default: any pod in this
     # namespace; set networkPolicy.prometheusNamespace to open it for a
     # dedicated monitoring namespace instead of every namespace.
@@ -26,24 +185,26 @@ spec:
         {{- if .Values.networkPolicy.prometheusNamespace }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.prometheusNamespace }}
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.prometheusNamespace | quote }}
         {{- else }}
         - podSelector: {}
         {{- end }}
       ports:
         - protocol: TCP
-          port: {{ .Values.server.metricsService.targetPort | default 9090 }}
+          port: {{ $npServerMetricsPort }}
+    {{- end }}
   egress:
     # Allow DNS resolution only in the cluster DNS namespace.
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dnsNamespace | default "kube-system" }}
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dnsNamespace | default "kube-system" | quote }}
       ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
+    {{- if kindIs "slice" .Values.networkPolicy.dnsIpBlocks }}
     {{- range .Values.networkPolicy.dnsIpBlocks }}
     # Extra DNS endpoint (e.g. NodeLocal DNSCache link-local IP), port 53 only.
     - to:
@@ -55,35 +216,47 @@ spec:
         - protocol: TCP
           port: 53
     {{- end }}
+    {{- end }}
     # Allow outbound traffic to target destinations, strictly excluding
-    # private RFC1918 networks, loopback, and cloud provider metadata addresses.
+    # private RFC1918 networks, loopback, "this network" (0.0.0.0/8), and
+    # cloud provider metadata addresses.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              - 0.0.0.0/8
               - 10.0.0.0/8
               - 172.16.0.0/12
               - 192.168.0.0/16
               - 127.0.0.0/8
               - 169.254.0.0/16
               - 169.254.169.254/32
+              - 100.64.0.0/10
               - 100.100.100.200/32
               - 168.63.129.16/32
+              - 192.0.0.0/24
+              - 192.0.0.192/32
         - ipBlock:
             cidr: "::/0"
             except:
+              - "::/128"
               - "::1/128"
               - "fc00::/7"
               - "fe80::/10"
+              - "fec0::/10"
               - "fd00:ec2::254/128"
               - "::ffff:0:0/96"
+              - "::ffff:0:0:0/96"
+              - "64:ff9b:1::/48"
 {{- end }}
-{{- if and .Values.client.enabled .Values.networkPolicy.enabled }}
+{{- if and $clientEnabled $npEnabled }}
+{{- if $serverEnabled }}
 ---
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "uncrowned-king.client.fullname" . }}
+  name: {{ include "uncrowned-king.client.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
 spec:
@@ -93,20 +266,30 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  {{- $clientClusterSocks := eq $npClientExposure "cluster" }}
+  {{- if or $clientClusterSocks $clientObsEnabled }}
   ingress:
-    {{- if eq (.Values.client.socks5.exposure | default "local") "cluster" }}
+    {{- if $clientClusterSocks }}
     # The SOCKS listener is unauthenticated. Only the explicitly configured
     # namespaces/pods may reach it; an empty allow-list means this namespace.
+    # When both allowedNamespaces and allowedPods are set, each peer entry
+    # combines namespaceSelector AND podSelector so pod isolation is preserved.
     - from:
+        {{- $allowedPods := .Values.client.socks5.allowedPods }}
         {{- if .Values.client.socks5.allowedNamespaces }}
         {{- range .Values.client.socks5.allowedNamespaces }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ . }}
+              kubernetes.io/metadata.name: {{ . | quote }}
+          {{- if $allowedPods }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $allowedPods | nindent 14 }}
+          {{- end }}
         {{- end }}
         {{- else }}
         - podSelector:
-            {{- with .Values.client.socks5.allowedPods }}
+            {{- with $allowedPods }}
             matchLabels:
               {{- toYaml . | nindent 14 }}
             {{- else }}
@@ -115,8 +298,9 @@ spec:
         {{- end }}
       ports:
         - protocol: TCP
-          port: {{ .Values.client.socks5.port }}
+          port: {{ $npClientSocksPort }}
     {{- end }}
+    {{- if $clientObsEnabled }}
     # Allow metrics scraping from Prometheus. Default: any pod in this
     # namespace; set networkPolicy.prometheusNamespace to open it for a
     # dedicated monitoring namespace instead of every namespace.
@@ -124,24 +308,29 @@ spec:
         {{- if .Values.networkPolicy.prometheusNamespace }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.prometheusNamespace }}
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.prometheusNamespace | quote }}
         {{- else }}
         - podSelector: {}
         {{- end }}
       ports:
         - protocol: TCP
-          port: {{ .Values.client.metrics.port }}
+          port: {{ $npClientMetricsPort }}
+    {{- end }}
+  {{- else }}
+  ingress: []
+  {{- end }}
   egress:
     # Allow DNS resolution, restricted to the cluster DNS namespace.
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dnsNamespace | default "kube-system" }}
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dnsNamespace | default "kube-system" | quote }}
       ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
           port: 53
+    {{- if kindIs "slice" .Values.networkPolicy.dnsIpBlocks }}
     {{- range .Values.networkPolicy.dnsIpBlocks }}
     # Extra DNS endpoint (e.g. NodeLocal DNSCache link-local IP), port 53 only.
     - to:
@@ -153,25 +342,45 @@ spec:
         - protocol: TCP
           port: 53
     {{- end }}
+    {{- end }}
     # Allow outbound carrier connections only to this release's UK server.
-    {{- if .Values.server.enabled }}
+    {{- if $serverEnabled }}
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: {{ include "uncrowned-king.name" . }}
-              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/name: {{ include "uncrowned-king.name" . | quote }}
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
               app.kubernetes.io/component: server
       ports:
         - protocol: TCP
-          port: {{ .Values.server.service.ports.tls.port | default 443 }}
-        - protocol: UDP
-          port: {{ .Values.server.service.ports.quic.port | default 443 }}
+          port: {{ $npTlsPort }}
         - protocol: TCP
-          port: {{ .Values.server.service.ports.tls.targetPort | default 8443 }}
+          port: {{ $npTlsTargetPort }}
+        {{- if $serverQuicEnabled }}
         - protocol: UDP
-          port: {{ .Values.server.service.ports.quic.targetPort | default 8443 }}
+          port: {{ $npQuicPort }}
+        - protocol: UDP
+          port: {{ $npQuicTargetPort }}
+        {{- end }}
+    {{- end }}
+    {{- if kindIs "slice" .Values.networkPolicy.clientCarrierEgress }}
+    {{- range .Values.networkPolicy.clientCarrierEgress }}
+    # Explicitly configured carrier egress destination (required for standalone client mode).
+    - to:
+        - ipBlock:
+            cidr: {{ trim (toString .cidr) | quote }}
+            {{- with .except }}
+            except:
+              {{- range . }}
+              - {{ trim (toString .) | quote }}
+              {{- end }}
+            {{- end }}
+      ports:
+        - protocol: {{ upper (toString (.protocol | default "TCP")) }}
+          port: {{ int64 (.port | default 443) }}
+    {{- end }}
     {{- end }}
 {{- end }}

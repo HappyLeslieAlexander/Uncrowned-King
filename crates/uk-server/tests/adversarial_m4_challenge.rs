@@ -17,7 +17,6 @@
 )]
 
 use std::{
-    collections::BTreeSet,
     net::{IpAddr, Ipv4Addr},
     str::FromStr,
     time::Duration,
@@ -26,7 +25,6 @@ use std::{
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::AsyncRead;
 use uk_auth::{AuthChallenge, AuthError, AuthResponse, ReplayCache};
-use uk_mask::{REPLAY_WINDOW, ReplayDecision, ReplayRegistry, Replayed};
 use uk_policy::{Cidr, PolicyContext, PolicyDecision, PolicySet};
 use uk_proto::{
     Frame, FrameHeader, FrameIoError, FrameLimits, FrameType, ProtocolError, Settings, Target,
@@ -396,118 +394,6 @@ fn test_challenge_tcp_open_decode_all_target_types_and_truncation_preservation()
 // =========================================================================
 
 /// Oracle model for sliding replay window of size 1024
-struct ReplayOracle {
-    highest: u64,
-    seen: BTreeSet<u64>,
-}
-
-impl ReplayOracle {
-    fn new(initial_counter: u64) -> Self {
-        let mut seen = BTreeSet::new();
-        seen.insert(initial_counter);
-        Self {
-            highest: initial_counter,
-            seen,
-        }
-    }
-
-    fn check(&mut self, counter: u64) -> ReplayDecision {
-        if counter == 0 {
-            return ReplayDecision::Rejected(Replayed::Zero);
-        }
-        if counter > self.highest {
-            self.highest = counter;
-            self.seen.insert(counter);
-            // Prune counters outside 1024 window
-            let min_tracked = self.highest.saturating_sub(REPLAY_WINDOW - 1);
-            self.seen.retain(|&c| c >= min_tracked);
-            return ReplayDecision::Accepted;
-        }
-
-        let distance = self.highest - counter;
-        if distance >= REPLAY_WINDOW {
-            return ReplayDecision::Rejected(Replayed::BelowWindow);
-        }
-
-        if self.seen.contains(&counter) {
-            ReplayDecision::Rejected(Replayed::Duplicate)
-        } else {
-            self.seen.insert(counter);
-            ReplayDecision::Accepted
-        }
-    }
-}
-
-#[test]
-fn test_challenge_replay_advance_bitshift_oracle_100k_stress() {
-    let mut registry = ReplayRegistry::new(16);
-    let identity = 0xcafe_babe_u64;
-
-    let initial = 1000_u64;
-    assert_eq!(registry.commit(identity, initial), ReplayDecision::Accepted);
-    let mut oracle = ReplayOracle::new(initial);
-
-    // Run 100,000 deterministic adversarial operations
-    // Using a fast PRNG (LCG) for deterministic reproducibility without external deps
-    let mut seed = 0x123456789abcdef_u64;
-    let mut next_rand = || -> u64 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        seed
-    };
-
-    let mut current_highest = initial;
-
-    for step in 0..100_000 {
-        let op_type = next_rand() % 100;
-        let test_counter = match op_type {
-            // 0..40: Sequential or small advance (+1..+10)
-            0..=40 => {
-                let adv = (next_rand() % 10) + 1;
-                current_highest += adv;
-                current_highest
-            }
-            // 41..60: Replay a counter recently seen (within 0..100 distance)
-            41..=60 => {
-                let dist = next_rand() % 100;
-                current_highest.saturating_sub(dist)
-            }
-            // 61..75: Replay a counter deeper in window (100..1023 distance)
-            61..=75 => {
-                let dist = (next_rand() % (REPLAY_WINDOW - 100)) + 100;
-                current_highest.saturating_sub(dist)
-            }
-            // 76..85: Counter below window (> 1024 distance)
-            76..=85 => {
-                let dist = (next_rand() % 5000) + 1024;
-                current_highest.saturating_sub(dist)
-            }
-            // 86..92: Counter zero
-            86..=92 => 0,
-            // 93..97: Moderate forward jump (+50..+500)
-            93..=97 => {
-                let adv = (next_rand() % 450) + 50;
-                current_highest += adv;
-                current_highest
-            }
-            // 98..99: Large forward jump crossing entire 1024 window (+1025..+3000)
-            _ => {
-                let adv = (next_rand() % 2000) + 1025;
-                current_highest += adv;
-                current_highest
-            }
-        };
-
-        let oracle_decision = oracle.check(test_counter);
-        let registry_decision = registry.commit(identity, test_counter);
-
-        assert_eq!(
-            registry_decision, oracle_decision,
-            "Replay decision mismatch at step {} for counter {} (highest {}): registry={:?}, oracle={:?}",
-            step, test_counter, current_highest, registry_decision, oracle_decision
-        );
-    }
-}
-
 #[test]
 fn test_challenge_replay_cache_saturation_and_prune_adversarial() {
     // Capacity = 50, window = 100s

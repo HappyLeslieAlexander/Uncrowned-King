@@ -59,13 +59,12 @@ The initial version supports four carriers:
 
 All carriers must provide confidentiality and integrity. Plaintext UK is invalid.
 
-Carriers may optionally be wrapped in the transport masking extension
-([`masking-spec.md`](masking-spec.md)): an opt-in layer (default off) below
-TLS/QUIC that shapes the wire image — authenticated preludes gate the TCP
-handshake and per-credential ChaCha20 keystreams mask streams and QUIC
-datagrams — so passive observers cannot identify the protocol. Masking is not a
-cryptographic boundary; the carrier's TLS/QUIC protection remains mandatory and
-unmodified.
+For active-probing and passive-fingerprinting resistance, TCP deployments may
+enable the opt-in stealth TLS 1.3 carrier ([`stealth-spec.md`](stealth-spec.md),
+superseding the archived legacy `uk-mask` layer under
+[`archive/legacy-mask/`](../archive/legacy-mask/README.md)): browser-fingerprinted
+TLS 1.3 `ClientHello`s carry hidden X25519 authentication and unauthenticated
+probes fall back transparently to a configured `fallback_dest`.
 
 ### 3.2 ALPN
 

@@ -4,7 +4,7 @@
 server:
   existingTlsSecret: ci-tls-secret
   credentials:
-    - id: ci-client
+    - key_id: ci-client
       secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       policy_group: default
 

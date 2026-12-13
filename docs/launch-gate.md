@@ -23,6 +23,15 @@ Define the SLOs the rollout is gated on. Starting targets (tune to your load):
 
 ## Canary rollout
 
+For releases that include `release-manifest.json`, use the **published** GitHub
+Release as the promotion signal. Verify the manifest with `cosign verify-blob`,
+its accompanying `release-manifest.sigstore.json`, the release workflow identity
+at the exact tag, and the GitHub Actions OIDC issuer. The manifest pairs the two
+image digests and names the SHA-256 of each archive, including the SBOM archive.
+Deploy those image digests. Registry tags (including `latest`) change separately;
+a failed promotion can leave one tag updated while the Release remains a draft.
+Keep consumers on the previous published manifest until promotion succeeds.
+
 The K8s manifest is configured for a safe rollout out of the box:
 `strategy: RollingUpdate` with `maxUnavailable: 0` / `maxSurge: 1`,
 `minReadySeconds: 10`, and a `PodDisruptionBudget` of `minAvailable: 1`. A new
@@ -98,10 +107,13 @@ Gate the release on all of the following. Record who signed and when.
 - [ ] Threat model reviewed; `cargo-deny` + audit + fuzz smoke green in CI.
 - [ ] TLS identity and credentials issued per [`docs/key-management.md`](key-management.md); files `0600` (any group/other bit is rejected at startup), owned by the service user.
 - [ ] Policy denies private/reserved ranges first; allow-list scoped to real targets.
-- [ ] If transport masking is enabled: server/client settings match, the
-      masked TCP listener holds ≤ 64 credentials, and the QUIC designated
-      credential (`masking.quic_key_id`) is rotated with the release plan
-      ([`docs/masking-spec.md`](masking-spec.md)).
+- [ ] If stealth TLS 1.3 (`[stealth]`) is enabled: `quic_listen` / `quic://` are
+      disabled, `--require-stealth` is enforced on server and client, every
+      credential has a unique 16-hex `short_id`, `own_cert` enforces a
+      UK-dedicated keypair + DNS-only `server_names` + UK-only client leaf pins,
+      and multi-replica replay scope is accounted for
+      ([`docs/stealth-spec.md`](stealth-spec.md),
+      [`docs/key-management.md`](key-management.md) §1.6).
 
 **Release artifacts**
 - [ ] Tagged release built by `release.yml`: binaries + checksums + multi-arch image + SBOM + cosign signatures.

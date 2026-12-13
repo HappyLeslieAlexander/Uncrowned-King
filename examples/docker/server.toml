@@ -7,7 +7,9 @@
 listen = "0.0.0.0:9443"
 quic_listen = "0.0.0.0:9443"
 # The unauthenticated probe listener stays on loopback inside the container.
-# Use `docker exec`/a sidecar to scrape it; do not publish it.
+# The runtime image is distroless (no shell/curl); scrape it from a sidecar
+# sharing the container network namespace (e.g. network_mode: "service:server")
+# and do not publish it.
 observability_listen = "127.0.0.1:9090"
 cert_path = "/etc/uncrowned-king/server-cert.pem"
 key_path = "/etc/uncrowned-king/server-key.pem"

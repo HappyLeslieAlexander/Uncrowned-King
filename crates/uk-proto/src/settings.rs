@@ -35,10 +35,14 @@ pub const MAX_NEGOTIATED_IDLE_TIMEOUT_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// longer accepted: revision 2 is the first frozen protocol revision.
 pub const PROTOCOL_REVISION_V1_0: u64 = 2;
 
+/// Wire protocol revision implemented by Uncrowned King v3.0 stealth carriers
+/// (client-speaks-first `AUTH_RESPONSE`, mutual `AUTH_ACK`, and `PADDING`).
+pub const PROTOCOL_REVISION_V3_0: u64 = 3;
+
 /// Maximum number of settings entries permitted in a SETTINGS frame.
 pub const MAX_SETTINGS_COUNT: usize = 64;
 
-/// Known v1.0 setting keys.
+/// Known v1.0 / v3.0 setting keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u64)]
 pub enum SettingKey {
@@ -56,6 +60,8 @@ pub enum SettingKey {
     IdleTimeoutSeconds = 6,
     /// Protocol revision.
     ProtocolRevision = 7,
+    /// Whether `PADDING` (`0x07`) frames are supported (v3.0).
+    SupportsPadding = 8,
 }
 
 impl TryFrom<u64> for SettingKey {
@@ -70,6 +76,7 @@ impl TryFrom<u64> for SettingKey {
             5 => Ok(Self::SupportsUdpStreamFallback),
             6 => Ok(Self::IdleTimeoutSeconds),
             7 => Ok(Self::ProtocolRevision),
+            8 => Ok(Self::SupportsPadding),
             _ => Err(ProtocolError::InvalidSettings("unknown setting key")),
         }
     }
@@ -81,7 +88,7 @@ pub struct Settings {
     values: BTreeMap<SettingKey, u64>,
 }
 
-/// SETTINGS values after applying v0.1 defaults and validation.
+/// SETTINGS values after applying defaults and validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NegotiatedSettings {
     /// Maximum frame payload size accepted by the peer.
@@ -96,6 +103,8 @@ pub struct NegotiatedSettings {
     pub supports_udp_stream_fallback: bool,
     /// Peer-advertised idle timeout in seconds. Zero disables idle timeout.
     pub idle_timeout_seconds: u64,
+    /// Whether `PADDING` (`0x07`) cover frames are supported by the peer.
+    pub supports_padding: bool,
 }
 
 impl NegotiatedSettings {
@@ -165,10 +174,24 @@ impl Settings {
     /// The protocol revision must match [`PROTOCOL_REVISION_V1_0`] exactly;
     /// there is no version negotiation. A mismatch fails closed.
     pub fn negotiated_v1_0(&self) -> ProtocolResult<NegotiatedSettings> {
+        self.negotiated_for_revision(PROTOCOL_REVISION_V1_0)
+    }
+
+    /// Applies v3.0 SETTINGS defaults and rejects unsupported peer values.
+    ///
+    /// The protocol revision must match [`PROTOCOL_REVISION_V3_0`] exactly.
+    pub fn negotiated_v3_0(&self) -> ProtocolResult<NegotiatedSettings> {
+        self.negotiated_for_revision(PROTOCOL_REVISION_V3_0)
+    }
+
+    fn negotiated_for_revision(
+        &self,
+        expected_revision: u64,
+    ) -> ProtocolResult<NegotiatedSettings> {
         let Some(revision) = self.get(SettingKey::ProtocolRevision) else {
             return Err(ProtocolError::InvalidSettings("missing protocol revision"));
         };
-        if revision != PROTOCOL_REVISION_V1_0 {
+        if revision != expected_revision {
             return Err(ProtocolError::InvalidSettings(
                 "unsupported protocol revision",
             ));
@@ -186,6 +209,7 @@ impl Settings {
             SettingKey::SupportsUdpStreamFallback,
             "supports_udp_stream_fallback",
         )?;
+        reject_boolean_setting(self, SettingKey::SupportsPadding, "supports_padding")?;
         reject_small_setting(
             self,
             SettingKey::MaxFrameSize,
@@ -235,6 +259,12 @@ impl Settings {
             ));
         }
 
+        let supports_padding = if expected_revision == PROTOCOL_REVISION_V1_0 {
+            false
+        } else {
+            self.get(SettingKey::SupportsPadding).unwrap_or(0) != 0
+        };
+
         Ok(NegotiatedSettings {
             max_frame_size,
             max_streams,
@@ -245,6 +275,7 @@ impl Settings {
                 .unwrap_or(1)
                 != 0,
             idle_timeout_seconds: self.get(SettingKey::IdleTimeoutSeconds).unwrap_or(0),
+            supports_padding,
         })
     }
 }
@@ -600,5 +631,66 @@ mod tests {
         assert_eq!(Settings::decode(&mut src), Err(ProtocolError::Truncated));
         // Did not consume any settings bytes beyond count
         assert_eq!(src.len(), initial_len - 1);
+    }
+
+    #[test]
+    fn negotiates_v3_0_settings_and_supports_padding() {
+        let mut settings = Settings::default();
+        settings.set(SettingKey::ProtocolRevision, PROTOCOL_REVISION_V3_0);
+        // Omitted SupportsPadding defaults to false.
+        let omitted = settings.negotiated_v3_0().unwrap();
+        assert!(!omitted.supports_padding);
+
+        // Revision 3 must fail closed on v1.0 negotiation, and revision 2 on v3.0.
+        assert_eq!(
+            settings.negotiated_v1_0(),
+            Err(ProtocolError::InvalidSettings(
+                "unsupported protocol revision"
+            ))
+        );
+        let mut v1 = Settings::default();
+        v1.set(SettingKey::ProtocolRevision, PROTOCOL_REVISION_V1_0);
+        assert_eq!(
+            v1.negotiated_v3_0(),
+            Err(ProtocolError::InvalidSettings(
+                "unsupported protocol revision"
+            ))
+        );
+
+        // Explicit 0 and 1 roundtrip and negotiate cleanly.
+        settings.set(SettingKey::SupportsPadding, 0);
+        assert!(!settings.negotiated_v3_0().unwrap().supports_padding);
+        settings.set(SettingKey::SupportsPadding, 1);
+        let mut wire = Vec::new();
+        settings.encode(&mut wire).unwrap();
+        let decoded = Settings::decode(&mut Bytes::from(wire)).unwrap();
+        assert!(decoded.negotiated_v3_0().unwrap().supports_padding);
+
+        // Non-boolean SupportsPadding (= 2) must be rejected.
+        settings.set(SettingKey::SupportsPadding, 2);
+        assert_eq!(
+            settings.negotiated_v3_0(),
+            Err(ProtocolError::InvalidSettings("supports_padding"))
+        );
+    }
+
+    #[test]
+    fn negotiated_v1_0_forces_supports_padding_false() {
+        let mut settings = Settings::default();
+        settings.set(SettingKey::ProtocolRevision, PROTOCOL_REVISION_V1_0);
+        settings.set(SettingKey::SupportsPadding, 1);
+
+        let negotiated = settings.negotiated_v1_0().unwrap();
+        assert!(
+            !negotiated.supports_padding,
+            "v1.0 negotiation must not enable v3.0-only SupportsPadding"
+        );
+
+        // Non-boolean SupportsPadding (= 2) is still rejected on v1.0.
+        settings.set(SettingKey::SupportsPadding, 2);
+        assert_eq!(
+            settings.negotiated_v1_0(),
+            Err(ProtocolError::InvalidSettings("supports_padding"))
+        );
     }
 }

@@ -1,18 +1,20 @@
 use std::{
     collections::HashMap,
-    future::Future,
+    future::{Future, poll_fn},
     io,
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use bytes::Bytes;
+use rand::RngCore;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{
         UdpSocket,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -24,23 +26,33 @@ use tracing::{Instrument, Span, debug, warn};
 use uk_auth::AuthenticatedIdentity;
 use uk_policy::PolicySet;
 use uk_proto::{
-    BoxedDatagramChannel, ErrorCode, TCP_CLOSE_ERROR, TCP_CLOSE_NORMAL, Target, UDP_CLOSE_ERROR,
+    BoxedDatagramChannel, ErrorCode, FlowShapingState, FrameType, TCP_CLOSE_NORMAL, Target,
     datagram, is_client_initiated_flow_id,
 };
 
 use super::context::{
-    AnyError, CarrierWriter, FlowEvent, FlowEventSender, FlowToken, HalfCloseSide, OpenDialLimiter,
-    OpenDialPermit, OpenFlowCancel, SessionShutdown, SessionTaskHandle, SessionTaskKind,
-    TargetCommand, TargetFlowControl, TargetFlowIdentity, UDP_TARGET_BUFFER_SIZE,
+    AnyError, CarrierWriter, DnsLookupLimiter, FlowEvent, FlowEventSender, FlowToken,
+    HalfCloseSide, OpenDialLimiter, OpenDialPermit, OpenFlowCancel, SessionShutdown,
+    SessionTaskHandle, SessionTaskKind, TargetCommand, TargetFlowControl, TargetFlowIdentity,
+    UDP_TARGET_BUFFER_SIZE, mark_task_inactive,
 };
 use super::dialer::{connect_allowed_target, connect_allowed_udp_target};
 use super::session::{
-    log_session_task_error, send_error, send_flow_event_or_shutdown, try_record_flow_activity,
+    log_session_task_error, send_flow_event_or_shutdown, try_record_flow_activity,
+    write_flow_frames_locked,
 };
-use super::tcp::{send_tcp_close, send_tcp_data};
-use super::udp::{UdpEmit, emit_udp_to_client, send_udp_close};
+use super::tcp::{send_flow_tcp_close, send_flow_terminal_tcp_error, send_tcp_data};
+use super::udp::{UdpEmit, emit_udp_to_client, send_flow_terminal_udp_error};
 
 use crate::observability::{RelayDirection, RelayProtocol, ServerMetrics};
+
+/// Distinguishes per-flow outbound target read failures from session-wide
+/// carrier write failures in background relay reader tasks.
+#[derive(Debug)]
+pub(crate) enum TargetReadRelayError {
+    TargetRead(io::Error),
+    CarrierWrite(AnyError),
+}
 pub(crate) struct ConnectTasks<T: 'static> {
     pub(crate) tasks: JoinSet<(SocketAddr, io::Result<T>)>,
     pub(crate) permits: HashMap<Id, OpenDialPermit>,
@@ -52,10 +64,28 @@ impl<T: 'static> Drop for ConnectTasks<T> {
     }
 }
 
+const fn is_open_task_kind(kind: SessionTaskKind) -> bool {
+    matches!(kind, SessionTaskKind::TcpOpen | SessionTaskKind::UdpOpen)
+}
+
+struct TaskActiveGuard {
+    cancelled: Arc<AtomicBool>,
+    active_count: Arc<AtomicUsize>,
+}
+
+impl Drop for TaskActiveGuard {
+    fn drop(&mut self) {
+        mark_task_inactive(&self.cancelled, &self.active_count);
+    }
+}
+
 pub(crate) struct SessionTasks {
     pub(crate) tasks: JoinSet<SessionTaskKind>,
     pub(crate) kinds: HashMap<Id, SessionTaskKind>,
     pub(crate) cancelled: HashMap<Id, Arc<AtomicBool>>,
+    pub(crate) active_count: Arc<AtomicUsize>,
+    pub(crate) tracked_open_tasks: usize,
+    pub(crate) datagram_reader: Option<(Id, SessionTaskHandle)>,
 }
 
 impl Drop for SessionTasks {
@@ -70,6 +100,9 @@ impl Default for SessionTasks {
             tasks: JoinSet::new(),
             kinds: HashMap::new(),
             cancelled: HashMap::new(),
+            active_count: Arc::new(AtomicUsize::new(0)),
+            tracked_open_tasks: 0,
+            datagram_reader: None,
         }
     }
 }
@@ -82,70 +115,104 @@ impl SessionTasks {
         self.reap_completed();
         let span = Span::current();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let cancelled_for_task = Arc::clone(&cancelled);
+        self.active_count.fetch_add(1, Ordering::AcqRel);
+        if is_open_task_kind(kind) {
+            self.tracked_open_tasks += 1;
+        }
+        let active_guard = TaskActiveGuard {
+            cancelled: Arc::clone(&cancelled),
+            active_count: Arc::clone(&self.active_count),
+        };
         let handle = self.tasks.spawn(
             async move {
+                let _active_guard = active_guard;
                 task.await;
-                cancelled_for_task.store(true, Ordering::Release);
                 kind
             }
             .instrument(span),
         );
-        let task_handle = SessionTaskHandle::new(handle.clone(), Arc::clone(&cancelled));
+        let task_handle = SessionTaskHandle::new(
+            handle.clone(),
+            Arc::clone(&cancelled),
+            Arc::clone(&self.active_count),
+        );
         self.kinds.insert(handle.id(), kind);
         self.cancelled.insert(handle.id(), cancelled);
+        if kind == SessionTaskKind::DatagramReader {
+            if let Some((_, previous)) = self
+                .datagram_reader
+                .replace((handle.id(), task_handle.clone()))
+            {
+                previous.abort();
+            }
+        }
         task_handle
     }
 
-    pub(crate) fn reap_completed(&mut self) {
-        while let Some(result) = self.tasks.try_join_next_with_id() {
-            match result {
-                Ok((id, kind)) => {
-                    self.kinds.remove(&id);
-                    self.cancelled.remove(&id);
-                    debug!(event = "server.session.task.done", kind = ?kind);
-                }
-                Err(err) => {
-                    let kind = self.kinds.remove(&err.id());
-                    self.cancelled.remove(&err.id());
-                    log_session_task_error(kind, &err);
-                }
+    fn remove_task_metadata(&mut self, id: Id) -> Option<SessionTaskKind> {
+        let kind = self.kinds.remove(&id);
+        if kind.is_some_and(is_open_task_kind) {
+            self.tracked_open_tasks = self.tracked_open_tasks.saturating_sub(1);
+        }
+        if self
+            .datagram_reader
+            .as_ref()
+            .is_some_and(|(reader_id, _)| *reader_id == id)
+        {
+            self.datagram_reader = None;
+        }
+        if let Some(cancelled) = self.cancelled.remove(&id) {
+            mark_task_inactive(&cancelled, &self.active_count);
+        }
+        kind
+    }
+
+    fn finish_reaped_task(
+        &mut self,
+        result: Result<(Id, SessionTaskKind), tokio::task::JoinError>,
+    ) {
+        match result {
+            Ok((id, kind)) => {
+                let _ = self.remove_task_metadata(id);
+                debug!(event = "server.session.task.done", kind = ?kind);
+            }
+            Err(err) => {
+                let kind = self.remove_task_metadata(err.id());
+                log_session_task_error(kind, &err);
             }
         }
     }
 
+    pub(crate) fn reap_completed(&mut self) {
+        while let Some(result) = self.tasks.try_join_next_with_id() {
+            self.finish_reaped_task(result);
+        }
+    }
+
+    pub(crate) fn has_tasks(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
+    pub(crate) fn tracked_open_tasks(&mut self) -> usize {
+        self.reap_completed();
+        self.tracked_open_tasks
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_empty(&mut self) -> bool {
         self.len() == 0
     }
 
     pub(crate) fn len(&mut self) -> usize {
         self.reap_completed();
-        self.kinds
-            .keys()
-            .filter(|id| {
-                self.cancelled
-                    .get(id)
-                    .is_some_and(|c| !c.load(Ordering::Acquire))
-            })
-            .count()
+        self.active_count.load(Ordering::Acquire)
     }
 
     pub(crate) async fn join_next(&mut self) {
         let Some(result) = self.tasks.join_next_with_id().await else {
             return;
         };
-        match result {
-            Ok((id, kind)) => {
-                self.kinds.remove(&id);
-                self.cancelled.remove(&id);
-                debug!(event = "server.session.task.done", kind = ?kind);
-            }
-            Err(err) => {
-                let kind = self.kinds.remove(&err.id());
-                self.cancelled.remove(&err.id());
-                log_session_task_error(kind, &err);
-            }
-        }
+        self.finish_reaped_task(result);
     }
 
     pub(crate) async fn join_all(&mut self) {
@@ -154,9 +221,16 @@ impl SessionTasks {
         }
     }
 
+    pub(crate) fn abort_datagram_reader(&mut self) {
+        if let Some((_, handle)) = self.datagram_reader.take() {
+            handle.abort();
+        }
+    }
+
     pub(crate) fn abort_all(&mut self) {
+        self.datagram_reader = None;
         for cancelled in self.cancelled.values() {
-            cancelled.store(true, Ordering::Release);
+            mark_task_inactive(cancelled, &self.active_count);
         }
         self.tasks.abort_all();
     }
@@ -168,7 +242,9 @@ pub(crate) struct TargetOpenTask {
     pub(crate) identity: AuthenticatedIdentity,
     pub(crate) policy_set: Arc<PolicySet>,
     pub(crate) open_dial_limiter: OpenDialLimiter,
+    pub(crate) dns_limiter: DnsLookupLimiter,
     pub(crate) target_connect_timeout: Option<Duration>,
+    pub(crate) privacy_log: bool,
     pub(crate) event_tx: FlowEventSender,
     pub(crate) shutdown: SessionShutdown,
     pub(crate) cancel: OpenFlowCancel,
@@ -180,7 +256,9 @@ pub(crate) struct UdpOpenTask {
     pub(crate) identity: AuthenticatedIdentity,
     pub(crate) policy_set: Arc<PolicySet>,
     pub(crate) open_dial_limiter: OpenDialLimiter,
+    pub(crate) dns_limiter: DnsLookupLimiter,
     pub(crate) target_connect_timeout: Option<Duration>,
+    pub(crate) privacy_log: bool,
     pub(crate) event_tx: FlowEventSender,
     pub(crate) shutdown: SessionShutdown,
     pub(crate) cancel: OpenFlowCancel,
@@ -194,6 +272,7 @@ pub(crate) struct TargetReaderTask {
     pub(crate) event_tx: FlowEventSender,
     pub(crate) shutdown: SessionShutdown,
     pub(crate) data_frame_size: usize,
+    pub(crate) supports_padding: bool,
 }
 
 pub(crate) struct UdpReaderTask {
@@ -205,7 +284,8 @@ pub(crate) struct UdpReaderTask {
     pub(crate) datagrams: Option<BoxedDatagramChannel>,
     pub(crate) event_tx: FlowEventSender,
     pub(crate) shutdown: SessionShutdown,
-    pub(crate) data_frame_size: usize,
+    pub(crate) max_frame_size: usize,
+    pub(crate) allow_stream_fallback: bool,
 }
 
 pub(crate) struct TargetWriterTask {
@@ -219,15 +299,23 @@ pub(crate) struct TargetWriterTask {
     pub(crate) write_timeout: Option<Duration>,
 }
 
-pub(crate) fn spawn_target_open(session_tasks: &mut SessionTasks, task: TargetOpenTask) {
+pub(crate) fn spawn_target_open(
+    session_tasks: &mut SessionTasks,
+    task: TargetOpenTask,
+) -> SessionTaskHandle {
     session_tasks.spawn(SessionTaskKind::TcpOpen, async move {
+        if task.shutdown.is_closed() || task.cancel.is_cancelled() {
+            return;
+        }
         let result = wait_for_open_task(
             connect_allowed_target(
                 &task.target,
                 &task.identity,
                 &task.policy_set,
                 &task.open_dial_limiter,
+                &task.dns_limiter,
                 task.target_connect_timeout,
+                task.privacy_log,
             ),
             &task.shutdown,
             &task.cancel,
@@ -249,18 +337,26 @@ pub(crate) fn spawn_target_open(session_tasks: &mut SessionTasks, task: TargetOp
             )
             .await;
         }
-    });
+    })
 }
 
-pub(crate) fn spawn_udp_open(session_tasks: &mut SessionTasks, task: UdpOpenTask) {
+pub(crate) fn spawn_udp_open(
+    session_tasks: &mut SessionTasks,
+    task: UdpOpenTask,
+) -> SessionTaskHandle {
     session_tasks.spawn(SessionTaskKind::UdpOpen, async move {
+        if task.shutdown.is_closed() || task.cancel.is_cancelled() {
+            return;
+        }
         let result = wait_for_open_task(
             connect_allowed_udp_target(
                 &task.target,
                 &task.identity,
                 &task.policy_set,
                 &task.open_dial_limiter,
+                &task.dns_limiter,
                 task.target_connect_timeout,
+                task.privacy_log,
             ),
             &task.shutdown,
             &task.cancel,
@@ -282,7 +378,7 @@ pub(crate) fn spawn_udp_open(session_tasks: &mut SessionTasks, task: UdpOpenTask
             )
             .await;
         }
-    });
+    })
 }
 
 pub(crate) async fn wait_for_open_task<F, T>(
@@ -293,10 +389,14 @@ pub(crate) async fn wait_for_open_task<F, T>(
 where
     F: Future<Output = T>,
 {
+    if shutdown.is_closed() || cancel.is_cancelled() {
+        return None;
+    }
     tokio::select! {
-        result = future => Some(result),
+        biased;
         () = shutdown.closed() => None,
         () = cancel.cancelled() => None,
+        result = future => Some(result),
     }
 }
 
@@ -312,17 +412,28 @@ pub(crate) fn spawn_target_reader(session_tasks: &mut SessionTasks, task: Target
             &task.event_tx,
             &task.shutdown,
             task.data_frame_size,
+            task.supports_padding,
         )
         .await
         {
-            Err(err) if !task.shutdown.is_closed() => {
-                warn!(event = "tcp.target.read.error", flow_id, error = %err);
-                flow_control.abort();
-                let _ =
-                    send_error(&task.carrier_writer, flow_id, ErrorCode::TargetUnavailable).await;
-                let _ = send_tcp_close(&task.carrier_writer, flow_id, TCP_CLOSE_ERROR).await;
+            Err(TargetReadRelayError::TargetRead(err)) if !task.shutdown.is_closed() => {
+                if flow_control.try_abort_for_error() {
+                    warn!(event = "tcp.target.read.error", flow_id, error = %err);
+                    let _ = send_flow_terminal_tcp_error(
+                        &task.carrier_writer,
+                        flow_id,
+                        ErrorCode::TargetUnavailable,
+                        &flow_control,
+                    )
+                    .await;
+                    flow_control.finish_terminal_error();
+                }
             }
-            _ => {}
+            Err(TargetReadRelayError::CarrierWrite(err)) => {
+                debug!(event = "tcp.carrier.write.error", flow_id, error = %err);
+                flow_control.abort();
+            }
+            Ok(()) | Err(TargetReadRelayError::TargetRead(_)) => {}
         }
         send_flow_event_or_shutdown(
             &task.event_tx,
@@ -399,33 +510,44 @@ pub(crate) fn spawn_datagram_reader(
 
 pub(crate) fn spawn_udp_reader(session_tasks: &mut SessionTasks, task: UdpReaderTask) {
     session_tasks.spawn(SessionTaskKind::UdpReader, async move {
+        let flow_id = task.flow_id;
         let flow_control = task.flow_control.clone();
         match relay_udp_target_to_client(
-            task.flow_id,
+            flow_id,
             task.target_socket,
             task.flow_control,
             &task.carrier_writer,
             task.datagrams.as_ref(),
             &task.event_tx,
             &task.shutdown,
-            task.data_frame_size,
+            task.max_frame_size,
+            task.allow_stream_fallback,
         )
         .await
         {
-            Err(err) if !task.shutdown.is_closed() => {
-                let flow_id = task.flow_id;
-                warn!(event = "udp.target.read.error", flow_id, error = %err);
-                flow_control.abort();
-                let _ =
-                    send_error(&task.carrier_writer, flow_id, ErrorCode::TargetUnavailable).await;
-                let _ = send_udp_close(&task.carrier_writer, flow_id, UDP_CLOSE_ERROR).await;
+            Err(TargetReadRelayError::TargetRead(err)) if !task.shutdown.is_closed() => {
+                if flow_control.try_abort_for_error() {
+                    warn!(event = "udp.target.read.error", flow_id, error = %err);
+                    let _ = send_flow_terminal_udp_error(
+                        &task.carrier_writer,
+                        flow_id,
+                        ErrorCode::TargetUnavailable,
+                        &flow_control,
+                    )
+                    .await;
+                    flow_control.finish_terminal_error();
+                }
             }
-            _ => {}
+            Err(TargetReadRelayError::CarrierWrite(err)) => {
+                debug!(event = "udp.carrier.write.error", flow_id, error = %err);
+                flow_control.abort();
+            }
+            Ok(()) | Err(TargetReadRelayError::TargetRead(_)) => {}
         }
         send_flow_event_or_shutdown(
             &task.event_tx,
             FlowEvent::UdpReadClosed {
-                flow_id: task.flow_id,
+                flow_id,
                 token: task.token,
             },
             &task.shutdown,
@@ -449,12 +571,16 @@ pub(crate) fn spawn_target_writer(session_tasks: &mut SessionTasks, task: Target
         )
         .await
         {
-            Err(err) if !task.shutdown.is_closed() => {
+            Err(err) if !task.shutdown.is_closed() && flow_control.try_abort_for_error() => {
                 warn!(event = "tcp.target.write.error", flow_id, error = %err);
-                flow_control.abort();
-                let _ =
-                    send_error(&task.carrier_writer, flow_id, ErrorCode::TargetUnavailable).await;
-                let _ = send_tcp_close(&task.carrier_writer, flow_id, TCP_CLOSE_ERROR).await;
+                let _ = send_flow_terminal_tcp_error(
+                    &task.carrier_writer,
+                    flow_id,
+                    ErrorCode::TargetUnavailable,
+                    &flow_control,
+                )
+                .await;
+                flow_control.finish_terminal_error();
             }
             _ => {}
         }
@@ -498,14 +624,31 @@ pub(crate) fn spawn_half_close_timer(
     })
 }
 
-async fn write_target_command(
+/// Half-closes the outbound target write half while tolerating `NotConnected`
+/// (`ENOTCONN`), which macOS/BSD (and Linux after peer RST) return when the
+/// target closed the connection before the server flushed FIN.
+async fn shutdown_target_writer<W>(target_writer: &mut W) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    match target_writer.shutdown().await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotConnected => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+async fn write_target_command<W>(
     command: TargetCommand,
-    target_writer: &mut OwnedWriteHalf,
+    target_writer: &mut W,
     flow_control: &TargetFlowControl,
     event_tx: &FlowEventSender,
     metrics: &ServerMetrics,
     write_timeout: Option<Duration>,
-) -> Result<bool, AnyError> {
+) -> Result<bool, AnyError>
+where
+    W: AsyncWrite + Unpin,
+{
     match command {
         TargetCommand::Data(buffered_data) => {
             if flow_control.is_aborted() {
@@ -541,21 +684,45 @@ async fn write_target_command(
         }
         TargetCommand::Close => {
             flow_control.close();
-            target_writer.shutdown().await?;
+            shutdown_target_writer(target_writer).await?;
             Ok(true)
         }
     }
 }
 
 pub(crate) async fn relay_client_to_target(
-    mut target_writer: OwnedWriteHalf,
-    mut commands: mpsc::Receiver<TargetCommand>,
+    target_writer: OwnedWriteHalf,
+    commands: mpsc::Receiver<TargetCommand>,
     flow_control: TargetFlowControl,
     event_tx: &FlowEventSender,
     shutdown: &SessionShutdown,
     metrics: &ServerMetrics,
     write_timeout: Option<Duration>,
 ) -> Result<(), AnyError> {
+    relay_client_to_target_io(
+        target_writer,
+        commands,
+        flow_control,
+        event_tx,
+        shutdown,
+        metrics,
+        write_timeout,
+    )
+    .await
+}
+
+pub(crate) async fn relay_client_to_target_io<W>(
+    mut target_writer: W,
+    mut commands: mpsc::Receiver<TargetCommand>,
+    flow_control: TargetFlowControl,
+    event_tx: &FlowEventSender,
+    shutdown: &SessionShutdown,
+    metrics: &ServerMetrics,
+    write_timeout: Option<Duration>,
+) -> Result<(), AnyError>
+where
+    W: AsyncWrite + Unpin,
+{
     loop {
         if flow_control.is_aborted() {
             return Ok(());
@@ -580,7 +747,7 @@ pub(crate) async fn relay_client_to_target(
                     }
                 }
                 if flow_control.is_closed() && !flow_control.is_aborted() {
-                    target_writer.shutdown().await?;
+                    shutdown_target_writer(&mut target_writer).await?;
                 }
                 return Ok(());
             }
@@ -602,27 +769,68 @@ pub(crate) async fn relay_client_to_target(
         }
     }
     if flow_control.is_closed() && !flow_control.is_aborted() {
-        target_writer.shutdown().await?;
+        shutdown_target_writer(&mut target_writer).await?;
     }
     Ok(())
 }
 
+/// Ensures `EOF_CLOSE_SENDING -> EOF_CLOSE_SENT` runs even if the EOF close
+/// write errors or its future is dropped/cancelled mid-await.
+struct TargetReadEofCloseGuard<'a> {
+    flow_control: &'a TargetFlowControl,
+}
+
+impl Drop for TargetReadEofCloseGuard<'_> {
+    fn drop(&mut self) {
+        self.flow_control.finish_target_read_eof_close();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_target_to_client(
     flow_id: u64,
-    mut target_reader: OwnedReadHalf,
+    target_reader: OwnedReadHalf,
     flow_control: TargetFlowControl,
     carrier_writer: &CarrierWriter,
     event_tx: &FlowEventSender,
     shutdown: &SessionShutdown,
     data_frame_size: usize,
-) -> Result<(), AnyError> {
+    supports_padding: bool,
+) -> Result<(), TargetReadRelayError> {
+    relay_target_to_client_io(
+        flow_id,
+        target_reader,
+        flow_control,
+        carrier_writer,
+        event_tx,
+        shutdown,
+        data_frame_size,
+        supports_padding,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_target_to_client_io<R: AsyncRead + Unpin>(
+    flow_id: u64,
+    mut target_reader: R,
+    flow_control: TargetFlowControl,
+    carrier_writer: &CarrierWriter,
+    event_tx: &FlowEventSender,
+    shutdown: &SessionShutdown,
+    data_frame_size: usize,
+    supports_padding: bool,
+) -> Result<(), TargetReadRelayError> {
     let mut target_buf = vec![0_u8; data_frame_size].into_boxed_slice();
+    let mut shaper = FlowShapingState::new(supports_padding);
     loop {
         if shutdown.is_closed() || flow_control.is_aborted() {
             return Ok(());
         }
         let read = tokio::select! {
-            read = target_reader.read(target_buf.as_mut()) => read?,
+            read = target_reader.read(target_buf.as_mut()) => {
+                read.map_err(TargetReadRelayError::TargetRead)?
+            }
             () = shutdown.closed() => return Ok(()),
             () = flow_control.aborted() => return Ok(()),
         };
@@ -630,22 +838,71 @@ pub(crate) async fn relay_target_to_client(
             return Ok(());
         }
         if read == 0 {
-            send_tcp_close(carrier_writer, flow_id, TCP_CLOSE_NORMAL).await?;
+            if flow_control.try_begin_target_read_eof_close() {
+                let _eof_guard = TargetReadEofCloseGuard {
+                    flow_control: &flow_control,
+                };
+                let _ =
+                    send_flow_tcp_close(carrier_writer, flow_id, TCP_CLOSE_NORMAL, &flow_control)
+                        .await
+                        .map_err(TargetReadRelayError::CarrierWrite)?;
+            }
             return Ok(());
         }
-        send_tcp_data(
-            carrier_writer,
-            flow_id,
-            Bytes::copy_from_slice(&target_buf[..read]),
-            &flow_control,
-        )
-        .await?;
-        carrier_writer.metrics.record_relay_bytes(
-            RelayProtocol::Tcp,
-            RelayDirection::TargetToClient,
-            read,
-        );
-        try_record_flow_activity(event_tx, FlowEvent::Activity);
+        let payload = Bytes::copy_from_slice(&target_buf[..read]);
+        if shaper.is_active() {
+            let batches = shaper
+                .shape_tcp_data(flow_id, payload, data_frame_size, || {
+                    rand::thread_rng().next_u64()
+                })
+                .map_err(|err| TargetReadRelayError::CarrierWrite(err.into()))?;
+            for batch in batches {
+                let batch_payload_bytes: usize = batch
+                    .iter()
+                    .filter(|frame| frame.header.frame_type == FrameType::TcpData)
+                    .map(|frame| frame.payload.len())
+                    .sum();
+                if write_flow_frames_locked(carrier_writer, &batch, &flow_control)
+                    .await
+                    .map_err(TargetReadRelayError::CarrierWrite)?
+                {
+                    if batch_payload_bytes > 0 {
+                        carrier_writer.metrics.record_relay_bytes(
+                            RelayProtocol::Tcp,
+                            RelayDirection::TargetToClient,
+                            batch_payload_bytes,
+                        );
+                        try_record_flow_activity(event_tx, FlowEvent::Activity);
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
+        } else if send_tcp_data(carrier_writer, flow_id, payload, &flow_control)
+            .await
+            .map_err(TargetReadRelayError::CarrierWrite)?
+        {
+            carrier_writer.metrics.record_relay_bytes(
+                RelayProtocol::Tcp,
+                RelayDirection::TargetToClient,
+                read,
+            );
+            try_record_flow_activity(event_tx, FlowEvent::Activity);
+        } else {
+            return Ok(());
+        }
+    }
+}
+
+pub(crate) trait UdpTargetRecv {
+    fn poll_recv_datagram(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+}
+
+impl UdpTargetRecv for Arc<UdpSocket> {
+    fn poll_recv_datagram(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut read_buf = ReadBuf::new(buf);
+        std::task::ready!(UdpSocket::poll_recv(self, cx, &mut read_buf))?;
+        Poll::Ready(Ok(read_buf.filled().len()))
     }
 }
 
@@ -658,15 +915,44 @@ pub(crate) async fn relay_udp_target_to_client(
     datagrams: Option<&BoxedDatagramChannel>,
     event_tx: &FlowEventSender,
     shutdown: &SessionShutdown,
-    data_frame_size: usize,
-) -> Result<(), AnyError> {
+    max_frame_size: usize,
+    allow_stream_fallback: bool,
+) -> Result<(), TargetReadRelayError> {
+    relay_udp_target_to_client_io(
+        flow_id,
+        target_socket,
+        flow_control,
+        carrier_writer,
+        datagrams,
+        event_tx,
+        shutdown,
+        max_frame_size,
+        allow_stream_fallback,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_udp_target_to_client_io<S: UdpTargetRecv>(
+    flow_id: u64,
+    target_socket: S,
+    flow_control: TargetFlowControl,
+    carrier_writer: &CarrierWriter,
+    datagrams: Option<&BoxedDatagramChannel>,
+    event_tx: &FlowEventSender,
+    shutdown: &SessionShutdown,
+    max_frame_size: usize,
+    allow_stream_fallback: bool,
+) -> Result<(), TargetReadRelayError> {
     let mut target_buf = vec![0_u8; UDP_TARGET_BUFFER_SIZE].into_boxed_slice();
     loop {
         if shutdown.is_closed() || flow_control.is_aborted() {
             return Ok(());
         }
         let read = tokio::select! {
-            read = target_socket.recv(target_buf.as_mut()) => read?,
+            read = poll_fn(|cx| target_socket.poll_recv_datagram(cx, target_buf.as_mut())) => {
+                read.map_err(TargetReadRelayError::TargetRead)?
+            }
             () = shutdown.closed() => return Ok(()),
             () = flow_control.aborted() => return Ok(()),
         };
@@ -679,10 +965,12 @@ pub(crate) async fn relay_udp_target_to_client(
             datagrams,
             flow_id,
             payload,
-            data_frame_size,
+            max_frame_size,
+            allow_stream_fallback,
             &flow_control,
         )
-        .await?
+        .await
+        .map_err(TargetReadRelayError::CarrierWrite)?
         {
             UdpEmit::Sent => {
                 carrier_writer.metrics.record_relay_bytes(
@@ -692,12 +980,20 @@ pub(crate) async fn relay_udp_target_to_client(
                 );
                 try_record_flow_activity(event_tx, FlowEvent::UdpActivity(flow_id));
             }
+            UdpEmit::DiscardedAborted => return Ok(()),
             UdpEmit::DroppedTooLarge => {
                 warn!(
                     event = "udp.target.datagram.too_large",
                     flow_id,
                     payload_len = read,
-                    max_payload_len = data_frame_size
+                    max_payload_len = max_frame_size
+                );
+            }
+            UdpEmit::DroppedFallbackDisabled => {
+                debug!(
+                    event = "udp.target.datagram.fallback_disabled",
+                    flow_id,
+                    payload_len = read
                 );
             }
         }

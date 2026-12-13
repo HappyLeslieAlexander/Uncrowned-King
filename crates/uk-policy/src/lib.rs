@@ -88,8 +88,14 @@ impl PolicySet {
 
     /// Parses a TOML policy set.
     pub fn from_toml(input: &str) -> PolicyResult<Self> {
-        let raw: RawPolicySet =
-            toml::from_str(input).map_err(|err| PolicyError::InvalidToml(err.to_string()))?;
+        let raw: RawPolicySet = toml::from_str(input).map_err(|err| {
+            PolicyError::InvalidToml(uk_proto::format_redacted_toml_error(
+                "",
+                input,
+                err.span(),
+                err.message(),
+            ))
+        })?;
         raw.try_into()
     }
 
@@ -134,28 +140,53 @@ impl PolicySet {
                 PolicyDecision::Deny => PreResolveDecision::DeniedWithoutResolution,
             },
             Target::Domain(_, _) => {
-                // If no Allow rule can ever match, the decision is Deny
-                // regardless of what resolution would say.
-                if !self.rules.iter().any(|rule| {
-                    rule.action == PolicyDecision::Allow && rule.matches_fixed_predicates(context)
-                }) {
-                    return PreResolveDecision::DeniedWithoutResolution;
-                }
-                // First-match-wins over the rules that could still match: a
-                // definite deny settles the outcome without resolution, a
-                // definite allow (or anything resolution-dependent) does not.
+                // First-match-wins over the rules whose fixed predicates match:
+                // - An unconditional `Deny` rule (no `cidr` or `private`
+                //   predicate) settles the outcome as `Deny` regardless of DNS,
+                //   even when preceded by resolution-dependent `Deny` rules
+                //   (those can only deny or fall through, never allow).
+                // - A `Deny` rule without `cidr` and with `private = Some(true)`
+                //   matches any resolution containing a private IP, shadowing
+                //   every later `Allow` with `private = Some(true)`.
+                // - A `Deny` rule without `cidr` and with `private = Some(false)`
+                //   matches every all-public resolution, shadowing every later
+                //   `Allow` with `private != Some(true)`.
+                // - Once both polarities are denied, every non-empty resolution
+                //   is denied regardless of DNS, so settle immediately.
+                // - Reaching an unshadowed `Allow` rule means the target might
+                //   be allowed once resolved, so resolution is required.
+                let mut private_denied = false;
+                let mut public_denied = false;
                 for rule in &self.rules {
                     if !rule.matches_fixed_predicates(context) {
                         continue;
                     }
-                    if rule.resolution_dependent(context.target) {
-                        return PreResolveDecision::NeedsResolution;
-                    }
                     match rule.action {
                         PolicyDecision::Deny => {
-                            return PreResolveDecision::DeniedWithoutResolution;
+                            if !rule.resolution_dependent(context.target) {
+                                return PreResolveDecision::DeniedWithoutResolution;
+                            }
+                            if rule.cidr.is_none() {
+                                match rule.private {
+                                    Some(true) => private_denied = true,
+                                    Some(false) => public_denied = true,
+                                    None => {}
+                                }
+                                if private_denied && public_denied {
+                                    return PreResolveDecision::DeniedWithoutResolution;
+                                }
+                            }
                         }
-                        PolicyDecision::Allow => return PreResolveDecision::NeedsResolution,
+                        PolicyDecision::Allow => {
+                            let shadowed = if rule.private == Some(true) {
+                                private_denied
+                            } else {
+                                public_denied
+                            };
+                            if !shadowed {
+                                return PreResolveDecision::NeedsResolution;
+                            }
+                        }
                     }
                 }
                 PreResolveDecision::DeniedWithoutResolution
@@ -181,6 +212,68 @@ impl PolicySet {
                 && rule.private == Some(true)
             {
                 return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluates whether a single-label (non-FQDN) [`Target::Domain`] may
+    /// proceed to DNS resolution without leaking internal resolver existence
+    /// under broad public-only `Allow` rules (`RPP-02`).
+    ///
+    /// Rules are scanned in order with the same fixed-predicate semantics as
+    /// [`PolicySet::evaluate_pre_resolve`]:
+    /// - Non-matching rules (identity, host, port) are skipped.
+    /// - An unconditional `Deny` rule (`!rule.resolution_dependent`) settles
+    ///   immediately as `false`.
+    /// - A blanket-for-context `Deny` with `private = Some(true)` and no `cidr`
+    ///   shadows any later `Allow` with `private = Some(true)` (and analogously
+    ///   for `private = Some(false)` with no `cidr`).
+    /// - An `Allow` with `private = Some(true)` permits resolution unless
+    ///   shadowed by an earlier private `Deny` (covering CIDR-scoped private
+    ///   rules such as K8s/VPC ranges).
+    /// - An `Allow` with `private != Some(true)` permits resolution only when
+    ///   it explicitly names the host via `domain` or `domain_suffix` (unless
+    ///   shadowed by an earlier public `Deny`); broad public `Allow` rules do
+    ///   not trigger early approval and scanning continues for later explicit
+    ///   or private rules.
+    ///
+    /// Returns `false` for non-domain targets or when no matching rule permits
+    /// pre-resolution.
+    pub fn allows_single_label_domain_pre_resolve(&self, context: &PolicyContext<'_>) -> bool {
+        if !matches!(context.target, Target::Domain(_, _)) {
+            return false;
+        }
+        let mut private_denied = false;
+        let mut public_denied = false;
+        for rule in &self.rules {
+            if !rule.matches_fixed_predicates(context) {
+                continue;
+            }
+            match rule.action {
+                PolicyDecision::Deny => {
+                    if !rule.resolution_dependent(context.target) {
+                        return false;
+                    }
+                    if rule.cidr.is_none() {
+                        match rule.private {
+                            Some(true) => private_denied = true,
+                            Some(false) => public_denied = true,
+                            None => {}
+                        }
+                    }
+                }
+                PolicyDecision::Allow => {
+                    if rule.private == Some(true) {
+                        if !private_denied {
+                            return true;
+                        }
+                    } else if !public_denied
+                        && (rule.domain.is_some() || rule.domain_suffix.is_some())
+                    {
+                        return true;
+                    }
+                }
             }
         }
         false
@@ -250,7 +343,7 @@ impl PolicyRule {
         }
         if self
             .private
-            .is_some_and(|want_private| !private_matches(context, want_private))
+            .is_some_and(|want_private| !private_matches(self.action, context, want_private))
         {
             return false;
         }
@@ -359,17 +452,28 @@ impl Cidr {
         }
     }
 
-    /// Creates an IPv6 CIDR, rejecting a prefix longer than 128 bits.
+    /// Creates an IPv6 CIDR, rejecting a prefix longer than 128 bits or an
+    /// IPv4-mapped IPv6 CIDR (`::ffff:0:0/96` with `prefix >= 96`).
+    ///
+    /// [`Cidr::contains`] canonicalizes IPv4-mapped IPv6 targets to IPv4 before
+    /// matching, so an IPv6 CIDR inside `::ffff:0:0/96` with `prefix >= 96` can
+    /// never match any address. Rejecting it up front prevents silent no-op deny
+    /// rules; configure an IPv4 CIDR instead.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::InvalidCidr`] when `prefix > 128`.
+    /// Returns [`PolicyError::InvalidCidr`] when `prefix > 128` or when
+    /// `network` is an IPv4-mapped IPv6 address with `prefix >= 96`.
     pub fn new_v6(network: Ipv6Addr, prefix: u8) -> PolicyResult<Self> {
-        if prefix <= 128 {
-            Ok(Self::V6(network, prefix))
-        } else {
-            Err(PolicyError::InvalidCidr(format!("{network}/{prefix}")))
+        if prefix > 128 {
+            return Err(PolicyError::InvalidCidr(format!("{network}/{prefix}")));
         }
+        if prefix >= 96 && ipv4_mapped(network).is_some() {
+            return Err(PolicyError::InvalidCidr(format!(
+                "{network}/{prefix} (IPv4-mapped IPv6 CIDRs never match; use an IPv4 CIDR instead)"
+            )));
+        }
+        Ok(Self::V6(network, prefix))
     }
 
     /// Returns true when `ip` is inside this CIDR.
@@ -412,10 +516,16 @@ impl FromStr for Cidr {
             .parse()
             .map_err(|_| PolicyError::InvalidCidr(input.to_owned()))?;
         match ip {
-            IpAddr::V4(ip) => Self::new_v4(ip, prefix),
-            IpAddr::V6(ip) => Self::new_v6(ip, prefix),
+            IpAddr::V4(ip) => {
+                Self::new_v4(ip, prefix).map_err(|_| PolicyError::InvalidCidr(input.to_owned()))
+            }
+            IpAddr::V6(ip) => {
+                if prefix > 128 {
+                    return Err(PolicyError::InvalidCidr(input.to_owned()));
+                }
+                Self::new_v6(ip, prefix)
+            }
         }
-        .map_err(|_| PolicyError::InvalidCidr(input.to_owned()))
     }
 }
 
@@ -608,25 +718,56 @@ fn is_metadata_service_ip(ip: IpAddr) -> bool {
         IpAddr::V4(ip) => {
             ip == Ipv4Addr::new(169, 254, 169, 254)
                 || ip == Ipv4Addr::new(169, 254, 170, 2)
+                || ip == Ipv4Addr::new(169, 254, 170, 23)
+                || ip == Ipv4Addr::new(169, 254, 0, 23)
                 || ip == Ipv4Addr::new(100, 100, 100, 200)
                 || ip == Ipv4Addr::new(168, 63, 129, 16)
+                || ip == Ipv4Addr::new(192, 0, 0, 192)
         }
         IpAddr::V6(ip) => {
-            embedded_ipv4(ip).is_some_and(|ip| is_metadata_service_ip(IpAddr::V4(ip)))
+            // RFC 8215 (`64:ff9b:1::/48`) permits any RFC 6052 prefix length
+            // (/48, /56, /64, /96), so the embedded IPv4 address cannot be
+            // reliably decoded from the address alone. Unconditionally deny
+            // the entire `/48` in the hard metadata layer so explicit
+            // `private = true` rules can never reach metadata via any local
+            // NAT64 layout.
+            //
+            // RFC 5214 §6.1 ISATAP interface identifiers can appear under any
+            // upper `/64` prefix (including RFC 3056 6to4 `2002::/16`), so
+            // check `isatap_embedded_ipv4` independently of `embedded_ipv4`.
+            //
+            // RFC 4380 Teredo (`2001:0000::/32`) embeds both the Teredo server
+            // IPv4 (`segments[2..4]`) and the bitwise-inverted client IPv4
+            // (`!segments[6..8]`); check both against the hard metadata layer.
+            is_ipv6_local_nat64(ip)
+                || embedded_ipv4(ip).is_some_and(|ip| is_metadata_service_ip(IpAddr::V4(ip)))
+                || isatap_embedded_ipv4(ip).is_some_and(|ip| is_metadata_service_ip(IpAddr::V4(ip)))
+                || teredo_embedded_ipv4s(ip).is_some_and(|(server_v4, client_v4)| {
+                    is_metadata_service_ip(IpAddr::V4(server_v4))
+                        || is_metadata_service_ip(IpAddr::V4(client_v4))
+                })
                 || ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023)
+                || ip == Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254)
+                || ip == Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe)
+                || ip == Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe)
         }
     }
 }
 
-fn private_matches(context: &PolicyContext<'_>, want_private: bool) -> bool {
+fn private_matches(
+    action: PolicyDecision,
+    context: &PolicyContext<'_>,
+    want_private: bool,
+) -> bool {
     let ips = target_ips(context.target, context.resolved_ips);
     if ips.is_empty() {
         return false;
     }
-    if want_private {
-        ips.into_iter().any(is_private)
-    } else {
-        ips.into_iter().all(|ip| !is_private(ip))
+    match (want_private, action) {
+        (false, _) => ips.into_iter().all(|ip| !is_private(ip)),
+        (true, PolicyDecision::Deny) => ips.into_iter().any(is_private),
+        (true, PolicyDecision::Allow) => ips.into_iter().all(is_private),
     }
 }
 
@@ -635,6 +776,7 @@ fn is_private(ip: IpAddr) -> bool {
         IpAddr::V4(ip) => is_restricted_ipv4(ip),
         IpAddr::V6(ip) => {
             embedded_ipv4(ip).is_some_and(|ip| is_private(IpAddr::V4(ip)))
+                || isatap_embedded_ipv4(ip).is_some_and(|ip| is_private(IpAddr::V4(ip)))
                 || ip.is_unique_local()
                 || ip.is_loopback()
                 || ip.is_unspecified()
@@ -643,6 +785,11 @@ fn is_private(ip: IpAddr) -> bool {
                 || is_ipv6_site_local(ip)
                 || is_ipv6_documentation(ip)
                 || is_ipv6_orchid(ip)
+                || is_ipv6_teredo(ip)
+                || is_ipv6_local_nat64(ip)
+                || is_ipv6_ipv4_translated(ip)
+                || is_ipv6_discard_only(ip)
+                || is_ipv6_benchmarking(ip)
         }
     }
 }
@@ -727,6 +874,49 @@ fn is_ipv6_orchid(ip: Ipv6Addr) -> bool {
     segments[0] == 0x2001 && matches!(segments[1] & 0xfff0, 0x0010 | 0x0020)
 }
 
+/// 64:ff9b:1::/48, the RFC 8215 local-use IPv4/IPv6 translation prefix.
+///
+/// Unlike RFC 6052 `64:ff9b::/96`, this prefix is explicitly non-globally
+/// routable and reserved for private/internal NAT64 gateways.
+fn is_ipv6_local_nat64(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    segments[..3] == [0x0064, 0xff9b, 0x0001]
+}
+
+/// ::ffff:0:0:0/96, the RFC 2765 SIIT IPv4-translated prefix.
+fn is_ipv6_ipv4_translated(ip: Ipv6Addr) -> bool {
+    ip.segments()[..6] == [0, 0, 0, 0, 0xffff, 0]
+}
+
+/// 100::/64, the RFC 6666 discard-only address block.
+fn is_ipv6_discard_only(ip: Ipv6Addr) -> bool {
+    ip.segments()[..4] == [0x0100, 0, 0, 0]
+}
+
+/// 2001:2::/48, the RFC 5180 IPv6 benchmarking range.
+fn is_ipv6_benchmarking(ip: Ipv6Addr) -> bool {
+    ip.segments()[..3] == [0x2001, 0x0002, 0x0000]
+}
+
+/// 2001:0000::/32, the RFC 4380 Teredo tunneling prefix.
+fn is_ipv6_teredo(ip: Ipv6Addr) -> bool {
+    teredo_embedded_ipv4s(ip).is_some()
+}
+
+/// Extracts `(server_ipv4, client_ipv4)` from an RFC 4380 Teredo address
+/// (`2001:0000::/32`), reversing the bitwise-inverted client IPv4 in bytes
+/// `12..16` (`segments[6..8]`).
+fn teredo_embedded_ipv4s(ip: Ipv6Addr) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let segments = ip.segments();
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        let server_v4 = ipv4_from_segments(segments[2], segments[3]);
+        let client_v4 = ipv4_from_segments(!segments[6], !segments[7]);
+        Some((server_v4, client_v4))
+    } else {
+        None
+    }
+}
+
 /// Returns the IPv4 address embedded in `ip` by any known transition format.
 ///
 /// Deliberately broader than [`ipv4_mapped`], and used only by the deny-side
@@ -742,10 +932,15 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(mapped) = ipv4_mapped(ip) {
         return Some(mapped);
     }
-    // RFC 6052 well-known NAT64 prefix. The specification also permits
-    // network-specific prefixes at /32, /40, /48, /56, /64 and /96; those are
-    // site configuration and cannot be recognized from the address alone.
+    // RFC 6052 well-known fixed /96 NAT64 prefix (`64:ff9b::/96`).
+    // RFC 8215 (`64:ff9b:1::/48`) allows variable prefix lengths (/48, /56,
+    // /64, /96) and is unconditionally denied as a whole in both
+    // `is_metadata_service_ip` and `is_private` rather than decoded here.
     if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return Some(ipv4_from_segments(segments[6], segments[7]));
+    }
+    // RFC 2765 SIIT IPv4-translated fixed /96 prefix (`::ffff:0:0:0/96`).
+    if segments[..6] == [0, 0, 0, 0, 0xffff, 0] {
         return Some(ipv4_from_segments(segments[6], segments[7]));
     }
     // RFC 4291 IPv4-compatible addresses (deprecated). The unspecified address
@@ -760,6 +955,19 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
         return Some(ipv4_from_segments(segments[1], segments[2]));
     }
     None
+}
+
+/// Extracts the IPv4 address embedded in an RFC 5214 §6.1 ISATAP interface
+/// identifier (`::0000:5efe:a.b.c.d` for private/local IPv4 or
+/// `::0200:5efe:a.b.c.d` with the universal/local bit set for global IPv4),
+/// regardless of the upper `/64` routing prefix (including 6to4 `2002::/16`).
+fn isatap_embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segments = ip.segments();
+    if (segments[4] & 0xfdff) == 0 && segments[5] == 0x5efe {
+        Some(ipv4_from_segments(segments[6], segments[7]))
+    } else {
+        None
+    }
 }
 
 fn ipv4_mapped(ip: Ipv6Addr) -> Option<Ipv4Addr> {
@@ -2117,6 +2325,8 @@ mod tests {
         let embedded = [
             "::ffff:168.63.129.16",
             "64:ff9b::168.63.129.16",
+            "64:ff9b:1::168.63.129.16",
+            "::ffff:0:168.63.129.16",
             "::168.63.129.16",
             "2002:a83f:8110::",
         ];
@@ -2128,5 +2338,1007 @@ mod tests {
                 "failed to deny {ip}"
             );
         }
+    }
+
+    #[test]
+    fn pre_resolve_denies_unconditional_deny_after_resolution_dependent_deny() {
+        // Common corporate policy order: blanket private deny, then explicit
+        // domain blacklist, then broad allow. Domains matched by the blacklist
+        // must be denied without triggering DNS resolution.
+        let policy = PolicySet::from_toml(
+            r#"
+            [[rules]]
+            action = "deny"
+            private = true
+
+            [[rules]]
+            action = "deny"
+            domain_suffix = ".internal.corp"
+
+            [[rules]]
+            action = "allow"
+            "#,
+        )
+        .unwrap();
+
+        let blocked = Target::Domain("db.internal.corp".to_owned(), 443);
+        assert_eq!(
+            policy.evaluate_pre_resolve(&context(&blocked, None, &[])),
+            PreResolveDecision::DeniedWithoutResolution
+        );
+
+        let allowed = Target::Domain("public.example.com".to_owned(), 443);
+        assert_eq!(
+            policy.evaluate_pre_resolve(&context(&allowed, None, &[])),
+            PreResolveDecision::NeedsResolution
+        );
+
+        // Same invariant when a CIDR deny precedes an unconditional domain deny.
+        let cidr_first = PolicySet::from_toml(
+            r#"
+            [[rules]]
+            action = "deny"
+            cidr = "10.0.0.0/8"
+
+            [[rules]]
+            action = "deny"
+            domain = "secret.example.com"
+
+            [[rules]]
+            action = "allow"
+            "#,
+        )
+        .unwrap();
+        let secret = Target::Domain("secret.example.com".to_owned(), 443);
+        assert_eq!(
+            cidr_first.evaluate_pre_resolve(&context(&secret, None, &[])),
+            PreResolveDecision::DeniedWithoutResolution
+        );
+        assert_eq!(
+            cidr_first.evaluate_pre_resolve(&context(&allowed, None, &[])),
+            PreResolveDecision::NeedsResolution
+        );
+    }
+
+    #[test]
+    fn rejects_ipv4_mapped_ipv6_cidrs_and_keeps_valid_ipv6_cidrs() {
+        for mapped in [
+            "::ffff:0:0/96",
+            "::ffff:10.0.0.0/104",
+            "::ffff:93.184.216.34/128",
+        ] {
+            let err = mapped.parse::<Cidr>().unwrap_err();
+            assert!(
+                matches!(err, PolicyError::InvalidCidr(ref msg) if msg.contains("IPv4 CIDR")),
+                "mapped CIDR {mapped} must be rejected with guidance, got {err:?}"
+            );
+
+            let toml_err = PolicySet::from_toml(&format!(
+                r#"
+                [[rules]]
+                action = "deny"
+                cidr = "{mapped}"
+                "#
+            ))
+            .unwrap_err();
+            assert!(matches!(toml_err, PolicyError::InvalidCidr(_)));
+        }
+
+        // Direct constructor rejects prefix >= 96 inside ::ffff:0:0/96 as well.
+        assert!(Cidr::new_v6("::ffff:0.0.0.0".parse().unwrap(), 96).is_err());
+        assert!(Cidr::new_v6("::ffff:10.0.0.1".parse().unwrap(), 128).is_err());
+
+        // Normal IPv6 CIDRs (including ::/0 and prefixes < 96) stay valid.
+        for valid in [
+            "::/0",
+            "2001:db8::/32",
+            "fd00::/8",
+            "::1/128",
+            "::ffff:0:0/80",
+        ] {
+            assert!(
+                valid.parse::<Cidr>().is_ok(),
+                "valid IPv6 CIDR {valid} rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn denies_rfc8215_siit_discard_and_benchmarking_ipv6_ranges() {
+        let mut allow_public = PolicyRule::new(PolicyDecision::Allow);
+        allow_public.private = Some(false);
+        let public_policy = PolicySet::new(vec![allow_public]);
+
+        for restricted in [
+            "64:ff9b:1::1",
+            "64:ff9b:1::93.184.216.34",
+            "64:ff9b:1:abcd::10.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "::ffff:0:93.184.216.34",
+            "100::1",
+            "100::ffff:ffff:ffff:ffff",
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+        ] {
+            let target = Target::Ipv6(restricted.parse().unwrap(), 443);
+            assert_eq!(
+                public_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Deny,
+                "restricted IPv6 {restricted} must be denied under private = false"
+            );
+        }
+
+        // Adjacent global unicast addresses outside those prefixes remain allowed.
+        for public in ["64:ff9b:2::1", "100:0:0:1::1", "2001:2:1::1"] {
+            let target = Target::Ipv6(public.parse().unwrap(), 443);
+            assert_eq!(
+                public_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Allow,
+                "global IPv6 {public} outside restricted blocks must stay allowed"
+            );
+        }
+
+        // Embedded metadata IPs inside RFC 8215 / SIIT prefixes are denied even with private = true.
+        let mut allow_private = PolicyRule::new(PolicyDecision::Allow);
+        allow_private.private = Some(true);
+        let private_policy = PolicySet::new(vec![allow_private]);
+        for embedded_meta in [
+            "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1:42::169.254.170.23",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:169.254.170.23",
+        ] {
+            let target = Target::Ipv6(embedded_meta.parse().unwrap(), 80);
+            assert_eq!(
+                private_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Deny,
+                "embedded metadata IPv6 {embedded_meta} must be denied even under private = true"
+            );
+        }
+    }
+
+    #[test]
+    fn denies_eks_pod_identity_metadata_ips_even_when_private_allowed() {
+        let mut rule = PolicyRule::new(PolicyDecision::Allow);
+        rule.private = Some(true);
+        let policy = PolicySet::new(vec![rule]);
+
+        let targets = [
+            Target::Ipv4(Ipv4Addr::new(169, 254, 170, 23), 80),
+            Target::Ipv6("fd00:ec2::23".parse().unwrap(), 80),
+            Target::Ipv6("::ffff:169.254.170.23".parse().unwrap(), 80),
+            Target::Ipv6("64:ff9b::169.254.170.23".parse().unwrap(), 80),
+        ];
+        for target in targets {
+            assert_eq!(
+                policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Deny,
+                "EKS pod identity metadata target {target:?} must be unconditionally denied"
+            );
+        }
+
+        let domain = Target::Domain("eks-pod-identity.example".to_owned(), 80);
+        for ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 170, 23)),
+            IpAddr::V6("fd00:ec2::23".parse().unwrap()),
+        ] {
+            assert_eq!(
+                policy.evaluate(&context(&domain, None, &[ip])),
+                PolicyDecision::Deny,
+                "domain resolving to EKS pod identity metadata {ip} must be denied"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc8215_local_nat64_hard_denied_across_rfc6052_layouts_literal_and_resolved() {
+        let mut allow_private = PolicyRule::new(PolicyDecision::Allow);
+        allow_private.private = Some(true);
+        let private_policy = PolicySet::new(vec![allow_private]);
+        let mut allow_public = PolicyRule::new(PolicyDecision::Allow);
+        allow_public.private = Some(false);
+        let public_policy = PolicySet::new(vec![allow_public]);
+
+        // Table-driven classification across RFC 8215 (`64:ff9b:1::/48`) using
+        // harmless RFC 5737 / RFC 6052 test IPv4s (`192.0.2.33`, `198.51.100.1`,
+        // `203.0.113.5`) in /48, /56, /64, and /96 embedding layouts, plus
+        // /48 boundaries and neighbors outside the prefix.
+        let cases: &[(&str, &str, bool)] = &[
+            ("rfc8215 /48 start", "64:ff9b:1::", true),
+            (
+                "rfc8215 /48 end",
+                "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+                true,
+            ),
+            ("rfc6052 /48 (192.0.2.33)", "64:ff9b:1:c000:2:2100::", true),
+            ("rfc6052 /56 (192.0.2.33)", "64:ff9b:1:abc0:0:221::", true),
+            ("rfc6052 /64 (192.0.2.33)", "64:ff9b:1:1:c0:2:2100:0", true),
+            ("rfc6052 /96 (192.0.2.33)", "64:ff9b:1::192.0.2.33", true),
+            (
+                "rfc6052 /96 subnet (198.51.100.1)",
+                "64:ff9b:1:1234::198.51.100.1",
+                true,
+            ),
+            ("rfc6052 /64 (203.0.113.5)", "64:ff9b:1:0:cb:71:500:0", true),
+            // Neighbors outside 64:ff9b:1::/48 must NOT be hard-denied as metadata.
+            (
+                "rfc6052 well-known /96 public",
+                "64:ff9b::93.184.216.34",
+                false,
+            ),
+            (
+                "neighbor below /48",
+                "64:ff9b:0:ffff:ffff:ffff:ffff:ffff",
+                false,
+            ),
+            ("neighbor above /48", "64:ff9b:2::1", false),
+        ];
+
+        let domain = Target::Domain("nat64-test.example".to_owned(), 80);
+        let priv_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let pub_v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+        for &(label, addr_str, hard_denied) in cases {
+            let v6: Ipv6Addr = addr_str.parse().unwrap();
+            let ip = IpAddr::V6(v6);
+            let literal = Target::Ipv6(v6, 80);
+            assert_eq!(is_metadata_service_ip(ip), hard_denied, "{label}");
+            if hard_denied {
+                assert_eq!(
+                    private_policy.evaluate(&context(&literal, None, &[])),
+                    PolicyDecision::Deny,
+                    "literal {label}"
+                );
+                assert_eq!(
+                    private_policy.evaluate_pre_resolve(&context(&literal, None, &[])),
+                    PreResolveDecision::DeniedWithoutResolution,
+                    "pre-resolve {label}"
+                );
+                for resolved in [vec![ip], vec![priv_v4, ip]] {
+                    assert_eq!(
+                        private_policy.evaluate(&context(&domain, None, &resolved)),
+                        PolicyDecision::Deny,
+                        "resolved private {label}"
+                    );
+                }
+                assert_eq!(
+                    public_policy.evaluate(&context(&domain, None, &[pub_v4, ip])),
+                    PolicyDecision::Deny,
+                    "resolved public+rfc8215 {label}"
+                );
+            } else {
+                assert_eq!(
+                    public_policy.evaluate(&context(&literal, None, &[])),
+                    PolicyDecision::Allow,
+                    "literal neighbor {label}"
+                );
+                assert_eq!(
+                    public_policy.evaluate(&context(&domain, None, &[ip])),
+                    PolicyDecision::Allow,
+                    "resolved neighbor {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn private_true_allow_requires_all_resolved_ips_private_while_deny_matches_any() {
+        let mut allow_private_rule = PolicyRule::new(PolicyDecision::Allow);
+        allow_private_rule.private = Some(true);
+        let allow_private = PolicySet::new(vec![allow_private_rule]);
+
+        let mut deny_private_rule = PolicyRule::new(PolicyDecision::Deny);
+        deny_private_rule.private = Some(true);
+        let mut fallback_allow = PolicyRule::new(PolicyDecision::Allow);
+        fallback_allow.private = Some(false);
+        let deny_private_then_allow = PolicySet::new(vec![deny_private_rule, fallback_allow]);
+
+        let target = Target::Domain("dual.internal.example".to_owned(), 443);
+        let priv_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let priv_v6 = IpAddr::V6("fd00::1".parse().unwrap());
+        let pub_v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let pub_v6 = IpAddr::V6("2606:4700:4700::1111".parse().unwrap());
+
+        // Mixed [private, public] or [public, private] must be denied by `allow private = true`.
+        assert_eq!(
+            allow_private.evaluate(&context(&target, None, &[priv_v4, pub_v4])),
+            PolicyDecision::Deny
+        );
+        assert_eq!(
+            allow_private.evaluate(&context(&target, None, &[pub_v4, priv_v4])),
+            PolicyDecision::Deny
+        );
+        assert_eq!(
+            allow_private.evaluate(&context(&target, None, &[priv_v6, pub_v6])),
+            PolicyDecision::Deny
+        );
+
+        // Purely private multi-IP resolution is allowed by `allow private = true`.
+        assert_eq!(
+            allow_private.evaluate(&context(&target, None, &[priv_v4, priv_v6])),
+            PolicyDecision::Allow
+        );
+
+        // Purely public resolution is denied by `allow private = true`.
+        assert_eq!(
+            allow_private.evaluate(&context(&target, None, &[pub_v4, pub_v6])),
+            PolicyDecision::Deny
+        );
+
+        // `deny private = true` still matches ANY private candidate in mixed resolution.
+        assert_eq!(
+            deny_private_then_allow.evaluate(&context(&target, None, &[pub_v4, priv_v4])),
+            PolicyDecision::Deny
+        );
+        assert_eq!(
+            deny_private_then_allow.evaluate(&context(&target, None, &[pub_v4, pub_v6])),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn policy_from_toml_redacts_unknown_field_and_raw_source_lines() {
+        let err = PolicySet::from_toml(
+            r#"
+            [[rules]]
+            action = "allow"
+            SUPER_SECRET_PASTED_KEY = "SUPER_SECRET_VALUE"
+            "#,
+        )
+        .unwrap_err();
+        let rendered = err.to_string();
+        assert!(matches!(err, PolicyError::InvalidToml(_)));
+        assert!(!rendered.contains("SUPER_SECRET_PASTED_KEY"));
+        assert!(!rendered.contains("SUPER_SECRET_VALUE"));
+    }
+
+    #[test]
+    fn denies_teredo_transition_and_embedded_metadata_addresses() {
+        let public_policy = PolicySet::new(vec![PolicyRule::new(PolicyDecision::Allow)]);
+        let mut allow_private = PolicyRule::new(PolicyDecision::Allow);
+        allow_private.private = Some(true);
+        let private_policy = PolicySet::new(vec![allow_private]);
+        let domain = Target::Domain("teredo.example".to_owned(), 80);
+
+        // Teredo embedding bitwise-inverted 169.254.169.254 (`!0xa9fe == 0x5601`) as client IPv4
+        // and public server 65.54.227.120 (`0x4136:0xe378`).
+        let teredo_client_imds: Ipv6Addr = "2001:0:4136:e378:8000:63bf:5601:5601".parse().unwrap();
+        // Teredo embedding 169.254.169.254 in the server IPv4 slot (`segments[2..4]`)
+        // with public client 93.184.216.34 (`!0x5db8 == 0xa247`, `!0xd822 == 0x27dd`).
+        let teredo_server_imds: Ipv6Addr = "2001:0:a9fe:a9fe:8000:63bf:a247:27dd".parse().unwrap();
+        // Teredo embedding Alibaba metadata 100.100.100.200 (`!0x6464 == 0x9b9b`, `!0x64c8 == 0x9b37`).
+        let teredo_aliyun_imds: Ipv6Addr = "2001:0:4136:e378:8000:63bf:9b9b:9b37".parse().unwrap();
+
+        for meta_v6 in [teredo_client_imds, teredo_server_imds, teredo_aliyun_imds] {
+            assert!(is_metadata_service_ip(IpAddr::V6(meta_v6)));
+            assert!(is_private(IpAddr::V6(meta_v6)));
+            let target = Target::Ipv6(meta_v6, 80);
+            assert_eq!(
+                public_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Deny
+            );
+            assert_eq!(
+                private_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Deny,
+                "Teredo metadata address {meta_v6} must be hard-denied even under private = true"
+            );
+            assert_eq!(
+                private_policy.evaluate(&context(&domain, None, &[IpAddr::V6(meta_v6)])),
+                PolicyDecision::Deny
+            );
+        }
+
+        // Teredo embedding private client 10.0.0.1 (`!0x0a00 == 0xf5ff`, `!0x0001 == 0xfffe`)
+        // and Teredo embedding purely public server+client must both be treated as restricted
+        // under default `private = false`.
+        let teredo_private_client: Ipv6Addr =
+            "2001:0:4136:e378:8000:63bf:f5ff:fffe".parse().unwrap();
+        let teredo_public_pair: Ipv6Addr = "2001:0:4136:e378:8000:63bf:a247:27dd".parse().unwrap();
+        for addr in [teredo_private_client, teredo_public_pair] {
+            assert!(!is_metadata_service_ip(IpAddr::V6(addr)));
+            assert!(is_private(IpAddr::V6(addr)));
+            let target = Target::Ipv6(addr, 443);
+            assert_eq!(
+                public_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Deny,
+                "Teredo address {addr} must be denied by default private = false"
+            );
+            assert_eq!(
+                public_policy.evaluate(&context(&domain, None, &[IpAddr::V6(addr)])),
+                PolicyDecision::Deny
+            );
+        }
+
+        // Adjacent prefix `2001:1::1` is outside `2001:0000::/32` and remains allowed.
+        let non_teredo: Ipv6Addr = "2001:1::1".parse().unwrap();
+        assert!(!is_private(IpAddr::V6(non_teredo)));
+        assert_eq!(
+            public_policy.evaluate(&context(&Target::Ipv6(non_teredo, 443), None, &[])),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn denies_isatap_private_and_metadata_addresses() {
+        let public_policy = PolicySet::new(vec![PolicyRule::new(PolicyDecision::Allow)]);
+        let mut allow_private = PolicyRule::new(PolicyDecision::Allow);
+        allow_private.private = Some(true);
+        let private_policy = PolicySet::new(vec![allow_private]);
+        let domain = Target::Domain("isatap.example".to_owned(), 80);
+
+        // ISATAP with global /64 prefix embedding cloud metadata (both u/g=0 and u/g=1).
+        for meta_str in [
+            "2001:db9::5efe:169.254.169.254",
+            "2001:db9::200:5efe:169.254.169.254",
+            "2001:db9::5efe:100.100.100.200",
+            "2001:db9::200:5efe:168.63.129.16",
+        ] {
+            let v6: Ipv6Addr = meta_str.parse().unwrap();
+            assert!(is_metadata_service_ip(IpAddr::V6(v6)), "{meta_str}");
+            assert_eq!(
+                public_policy.evaluate(&context(&Target::Ipv6(v6, 80), None, &[])),
+                PolicyDecision::Deny,
+                "ISATAP metadata {meta_str} must be denied under default private = false"
+            );
+            assert_eq!(
+                private_policy.evaluate(&context(&Target::Ipv6(v6, 80), None, &[])),
+                PolicyDecision::Deny,
+                "ISATAP metadata {meta_str} must be hard-denied even under private = true"
+            );
+            assert_eq!(
+                private_policy.evaluate(&context(&domain, None, &[IpAddr::V6(v6)])),
+                PolicyDecision::Deny
+            );
+        }
+
+        // ISATAP with global /64 prefix embedding private/loopback IPv4.
+        for priv_str in [
+            "2001:db9::5efe:10.0.0.1",
+            "2001:db9::200:5efe:127.0.0.1",
+            "2001:db9::5efe:192.168.1.10",
+            "::5efe:10.0.0.1",
+        ] {
+            let v6: Ipv6Addr = priv_str.parse().unwrap();
+            assert!(!is_metadata_service_ip(IpAddr::V6(v6)), "{priv_str}");
+            assert!(is_private(IpAddr::V6(v6)), "{priv_str}");
+            assert_eq!(
+                public_policy.evaluate(&context(&Target::Ipv6(v6, 443), None, &[])),
+                PolicyDecision::Deny,
+                "ISATAP private {priv_str} must be denied by default private = false"
+            );
+            assert_eq!(
+                public_policy.evaluate(&context(&domain, None, &[IpAddr::V6(v6)])),
+                PolicyDecision::Deny
+            );
+        }
+
+        // ISATAP with global /64 prefix embedding a public IPv4 remains allowed.
+        let isatap_public: Ipv6Addr = "2001:db9::200:5efe:93.184.216.34".parse().unwrap();
+        assert!(!is_metadata_service_ip(IpAddr::V6(isatap_public)));
+        assert!(!is_private(IpAddr::V6(isatap_public)));
+        assert_eq!(
+            public_policy.evaluate(&context(&Target::Ipv6(isatap_public, 443), None, &[])),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn denies_openstack_ipv6_metadata_even_when_private_allowed() {
+        let mut allow_private = PolicyRule::new(PolicyDecision::Allow);
+        allow_private.private = Some(true);
+        let private_policy = PolicySet::new(vec![allow_private]);
+
+        let openstack_v6: Ipv6Addr = "fe80::a9fe:a9fe".parse().unwrap();
+        assert!(is_metadata_service_ip(IpAddr::V6(openstack_v6)));
+        assert_eq!(
+            private_policy.evaluate(&context(&Target::Ipv6(openstack_v6, 80), None, &[])),
+            PolicyDecision::Deny
+        );
+        let domain = Target::Domain("openstack-imds.example".to_owned(), 80);
+        assert_eq!(
+            private_policy.evaluate(&context(&domain, None, &[IpAddr::V6(openstack_v6)])),
+            PolicyDecision::Deny
+        );
+    }
+
+    #[test]
+    fn allows_single_label_domain_pre_resolve_handles_cidr_explicit_and_shadowing() {
+        let redis = Target::Domain("redis".to_owned(), 6379);
+        let intranet = Target::Domain("intranet".to_owned(), 443);
+        let other = Target::Domain("other".to_owned(), 443);
+
+        // 1. Pure broad public allow (`private = false`) denies single-label names pre-resolve.
+        let broad_public = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "allow"
+"#,
+        )
+        .unwrap();
+        assert!(!broad_public.allows_single_label_domain_pre_resolve(&context(&redis, None, &[])));
+        assert!(
+            !broad_public.allows_single_label_domain_pre_resolve(&context(&intranet, None, &[]))
+        );
+
+        // 2. CIDR-scoped `private = true` (e.g. K8s ClusterIP 10.96.0.0/16) permits
+        // single-label resolution both standalone and when paired with a broad public rule.
+        let cidr_private_only = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "allow"
+cidr = "10.96.0.0/16"
+private = true
+"#,
+        )
+        .unwrap();
+        assert!(
+            cidr_private_only.allows_single_label_domain_pre_resolve(&context(&redis, None, &[]))
+        );
+
+        let broad_then_cidr_private = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "allow"
+
+[[rules]]
+action = "allow"
+cidr = "10.96.0.0/16"
+private = true
+"#,
+        )
+        .unwrap();
+        assert!(
+            broad_then_cidr_private.allows_single_label_domain_pre_resolve(&context(
+                &redis,
+                None,
+                &[]
+            ))
+        );
+
+        // 3. Explicit single-label `domain` / `domain_suffix` paired with a broad public
+        // fallback allows the named host while still denying unnamed single-label hosts.
+        let explicit_plus_broad = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "allow"
+domain = "intranet"
+
+[[rules]]
+action = "allow"
+"#,
+        )
+        .unwrap();
+        assert!(
+            explicit_plus_broad.allows_single_label_domain_pre_resolve(&context(
+                &intranet,
+                None,
+                &[]
+            ))
+        );
+        assert!(
+            !explicit_plus_broad.allows_single_label_domain_pre_resolve(&context(
+                &other,
+                None,
+                &[]
+            ))
+        );
+
+        let broad_then_explicit_suffix = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "allow"
+
+[[rules]]
+action = "allow"
+domain_suffix = "intranet"
+"#,
+        )
+        .unwrap();
+        assert!(
+            broad_then_explicit_suffix.allows_single_label_domain_pre_resolve(&context(
+                &intranet,
+                None,
+                &[]
+            ))
+        );
+        assert!(
+            !broad_then_explicit_suffix.allows_single_label_domain_pre_resolve(&context(
+                &other,
+                None,
+                &[]
+            ))
+        );
+    }
+
+    #[test]
+    fn allows_single_label_domain_pre_resolve_respects_deny_shadowing_and_non_domains() {
+        let redis = Target::Domain("redis".to_owned(), 6379);
+        let intranet = Target::Domain("intranet".to_owned(), 443);
+
+        // 4. Preceding `deny private = true` (without CIDR) shadows subsequent private allows.
+        let shadowed_private = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+private = true
+
+[[rules]]
+action = "allow"
+cidr = "10.96.0.0/16"
+private = true
+"#,
+        )
+        .unwrap();
+        assert!(
+            !shadowed_private.allows_single_label_domain_pre_resolve(&context(&redis, None, &[]))
+        );
+
+        // A `deny private = true` scoped to a different key_id does NOT shadow `client-a`.
+        let other_key_deny = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+key_id = "other-client"
+private = true
+
+[[rules]]
+action = "allow"
+cidr = "10.96.0.0/16"
+private = true
+"#,
+        )
+        .unwrap();
+        assert!(other_key_deny.allows_single_label_domain_pre_resolve(&context(&redis, None, &[])));
+
+        // 5. Preceding unconditional `deny domain` immediately blocks later private allows.
+        let denied_domain = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+domain = "redis"
+
+[[rules]]
+action = "allow"
+cidr = "10.96.0.0/16"
+private = true
+"#,
+        )
+        .unwrap();
+        assert!(!denied_domain.allows_single_label_domain_pre_resolve(&context(&redis, None, &[])));
+        assert!(
+            denied_domain.allows_single_label_domain_pre_resolve(&context(&intranet, None, &[]))
+        );
+
+        // 6. Preceding `deny private = false` (without CIDR) shadows subsequent public-only
+        // explicit domain rules, while leaving `private = true` rules unaffected.
+        let shadowed_public = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+private = false
+
+[[rules]]
+action = "allow"
+domain = "intranet"
+"#,
+        )
+        .unwrap();
+        assert!(
+            !shadowed_public.allows_single_label_domain_pre_resolve(&context(&intranet, None, &[]))
+        );
+
+        // 7. Non-domain targets always return false.
+        let ipv4 = Target::Ipv4(Ipv4Addr::new(10, 96, 0, 1), 6379);
+        assert!(!other_key_deny.allows_single_label_domain_pre_resolve(&context(&ipv4, None, &[])));
+    }
+
+    #[test]
+    fn denies_6to4_prefixed_isatap_private_and_metadata_addresses() {
+        let public_policy = PolicySet::new(vec![PolicyRule::new(PolicyDecision::Allow)]);
+        let mut allow_private = PolicyRule::new(PolicyDecision::Allow);
+        allow_private.private = Some(true);
+        let private_policy = PolicySet::new(vec![allow_private]);
+        let domain = Target::Domain("sixtofour-isatap.example".to_owned(), 80);
+
+        // 6to4 prefix with public outer IPv4 (93.184.216.34 = 0x5db8:0xd822)
+        // combined with ISATAP IIDs embedding cloud metadata IPv4 addresses.
+        for meta_str in [
+            "2002:5db8:d822::5efe:169.254.169.254",
+            "2002:5db8:d822::200:5efe:169.254.169.254",
+            "2002:5db8:d822::5efe:169.254.0.23",
+            "2002:5db8:d822::200:5efe:192.0.0.192",
+            "2002:5db8:d822::5efe:100.100.100.200",
+            "2002:5db8:d822::200:5efe:168.63.129.16",
+            // Outer 6to4 metadata with public ISATAP inner must also stay hard-denied.
+            "2002:a9fe:a9fe::200:5efe:93.184.216.34",
+        ] {
+            let v6: Ipv6Addr = meta_str.parse().unwrap();
+            assert!(is_metadata_service_ip(IpAddr::V6(v6)), "{meta_str}");
+            let target = Target::Ipv6(v6, 80);
+            assert_eq!(
+                public_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Deny,
+                "6to4+ISATAP metadata {meta_str} must be denied under private = false"
+            );
+            assert_eq!(
+                private_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Deny,
+                "6to4+ISATAP metadata {meta_str} must be hard-denied under private = true"
+            );
+            assert_eq!(
+                private_policy.evaluate(&context(&domain, None, &[IpAddr::V6(v6)])),
+                PolicyDecision::Deny,
+                "resolved 6to4+ISATAP metadata {meta_str} must be hard-denied"
+            );
+        }
+
+        // 6to4 prefix with public outer IPv4 combined with ISATAP private/loopback IPv4,
+        // plus 6to4 private outer combined with public ISATAP inner.
+        for priv_str in [
+            "2002:5db8:d822::5efe:10.0.0.1",
+            "2002:5db8:d822::200:5efe:10.0.0.1",
+            "2002:5db8:d822::5efe:127.0.0.1",
+            "2002:0a00:0001::200:5efe:93.184.216.34",
+        ] {
+            let v6: Ipv6Addr = priv_str.parse().unwrap();
+            assert!(!is_metadata_service_ip(IpAddr::V6(v6)), "{priv_str}");
+            assert!(is_private(IpAddr::V6(v6)), "{priv_str}");
+            let target = Target::Ipv6(v6, 443);
+            assert_eq!(
+                public_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Deny,
+                "6to4+ISATAP private {priv_str} must be denied under private = false"
+            );
+            assert_eq!(
+                public_policy.evaluate(&context(&domain, None, &[IpAddr::V6(v6)])),
+                PolicyDecision::Deny,
+                "resolved 6to4+ISATAP private {priv_str} must be denied under private = false"
+            );
+            // Private-allowed policy still permits non-metadata private targets.
+            assert_eq!(
+                private_policy.evaluate(&context(&target, None, &[])),
+                PolicyDecision::Allow,
+                "non-metadata 6to4+ISATAP private {priv_str} stays allowed under private = true"
+            );
+        }
+
+        // Public 6to4 outer + public ISATAP inner remains allowed.
+        let both_public: Ipv6Addr = "2002:5db8:d822::200:5efe:93.184.216.34".parse().unwrap();
+        assert!(!is_metadata_service_ip(IpAddr::V6(both_public)));
+        assert!(!is_private(IpAddr::V6(both_public)));
+        assert_eq!(
+            public_policy.evaluate(&context(&Target::Ipv6(both_public, 443), None, &[])),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn denies_gcp_oci_and_tencent_cloud_metadata_ips_even_when_private_allowed() {
+        let mut allow_private = PolicyRule::new(PolicyDecision::Allow);
+        allow_private.private = Some(true);
+        let private_policy = PolicySet::new(vec![allow_private]);
+        let domain = Target::Domain("cloud-imds.example".to_owned(), 80);
+
+        let metadata_ips: [IpAddr; 10] = [
+            // GCP Compute Engine IPv6 IMDS
+            IpAddr::V6("fd20:ce::254".parse().unwrap()),
+            // Oracle Cloud Infrastructure (OCI) IPv6 IMDS
+            IpAddr::V6("fd00:c1::a9fe:a9fe".parse().unwrap()),
+            // Oracle Compute Classic IPv4 IMDS + transition embeddings
+            IpAddr::V4(Ipv4Addr::new(192, 0, 0, 192)),
+            IpAddr::V6("::ffff:192.0.0.192".parse().unwrap()),
+            IpAddr::V6("64:ff9b::192.0.0.192".parse().unwrap()),
+            IpAddr::V6("2002:c000:00c0::1".parse().unwrap()),
+            // Tencent Cloud CVM IPv4 IMDS + transition embeddings
+            IpAddr::V4(Ipv4Addr::new(169, 254, 0, 23)),
+            IpAddr::V6("::ffff:169.254.0.23".parse().unwrap()),
+            IpAddr::V6("64:ff9b::169.254.0.23".parse().unwrap()),
+            IpAddr::V6("2001:0:4136:e378:8000:63bf:5601:ffe8".parse().unwrap()),
+        ];
+
+        for ip in metadata_ips {
+            assert!(
+                is_metadata_service_ip(ip),
+                "{ip} must be classified as IMDS"
+            );
+            let literal = match ip {
+                IpAddr::V4(v4) => Target::Ipv4(v4, 80),
+                IpAddr::V6(v6) => Target::Ipv6(v6, 80),
+            };
+            assert_eq!(
+                private_policy.evaluate(&context(&literal, None, &[])),
+                PolicyDecision::Deny,
+                "literal IMDS {ip} must be hard-denied even under private = true"
+            );
+            assert_eq!(
+                private_policy.evaluate_pre_resolve(&context(&literal, None, &[])),
+                PreResolveDecision::DeniedWithoutResolution,
+                "pre-resolve literal IMDS {ip} must be denied"
+            );
+            assert_eq!(
+                private_policy.evaluate(&context(&domain, None, &[ip])),
+                PolicyDecision::Deny,
+                "domain resolving to IMDS {ip} must be hard-denied even under private = true"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_resolve_denies_domains_shadowed_by_private_or_public_deny_polarity() {
+        let fqdn = Target::Domain("secret.internal.corp".to_owned(), 443);
+        let pub_v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let priv_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let resolutions: [&[IpAddr]; 4] = [&[], &[pub_v4], &[priv_v4], &[pub_v4, priv_v4]];
+
+        // 1. Blanket `deny private = true` shadows `allow private = true`.
+        let shadowed_private = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+private = true
+
+[[rules]]
+action = "allow"
+private = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shadowed_private.evaluate_pre_resolve(&context(&fqdn, None, &[])),
+            PreResolveDecision::DeniedWithoutResolution
+        );
+        for resolved in resolutions {
+            assert_eq!(
+                shadowed_private.evaluate(&context(&fqdn, None, resolved)),
+                PolicyDecision::Deny
+            );
+        }
+
+        // 2. Blanket `deny private = false` shadows public-only `allow` (default `private = false`).
+        let shadowed_public = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+private = false
+
+[[rules]]
+action = "allow"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shadowed_public.evaluate_pre_resolve(&context(&fqdn, None, &[])),
+            PreResolveDecision::DeniedWithoutResolution
+        );
+        for resolved in resolutions {
+            assert_eq!(
+                shadowed_public.evaluate(&context(&fqdn, None, resolved)),
+                PolicyDecision::Deny
+            );
+        }
+
+        // 3. Exhaustive `deny private = true` + `deny private = false` shadows any subsequent `allow`.
+        let exhaustive_deny = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+private = true
+
+[[rules]]
+action = "deny"
+private = false
+
+[[rules]]
+action = "allow"
+private = true
+
+[[rules]]
+action = "allow"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            exhaustive_deny.evaluate_pre_resolve(&context(&fqdn, None, &[])),
+            PreResolveDecision::DeniedWithoutResolution
+        );
+        for resolved in resolutions {
+            assert_eq!(
+                exhaustive_deny.evaluate(&context(&fqdn, None, resolved)),
+                PolicyDecision::Deny
+            );
+        }
+    }
+
+    #[test]
+    fn pre_resolve_preserves_needs_resolution_when_polarity_is_not_shadowed() {
+        let fqdn = Target::Domain("secret.internal.corp".to_owned(), 443);
+        let pub_v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let priv_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+
+        // 1. `deny private = true` followed by `allow private = true` followed by public `allow`
+        //    (public resolutions can still reach rule 3).
+        let shadowed_then_public = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+private = true
+
+[[rules]]
+action = "allow"
+private = true
+
+[[rules]]
+action = "allow"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shadowed_then_public.evaluate_pre_resolve(&context(&fqdn, None, &[])),
+            PreResolveDecision::NeedsResolution
+        );
+        assert_eq!(
+            shadowed_then_public.evaluate(&context(&fqdn, None, &[pub_v4])),
+            PolicyDecision::Allow
+        );
+
+        // 2. `deny private = false` does NOT shadow `allow private = true`.
+        let deny_public_allow_private = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+private = false
+
+[[rules]]
+action = "allow"
+private = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            deny_public_allow_private.evaluate_pre_resolve(&context(&fqdn, None, &[])),
+            PreResolveDecision::NeedsResolution
+        );
+        assert_eq!(
+            deny_public_allow_private.evaluate(&context(&fqdn, None, &[priv_v4])),
+            PolicyDecision::Allow
+        );
+
+        // 3. CIDR-scoped `deny private = true` does NOT shadow broader `allow private = true`.
+        let cidr_deny_private = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+cidr = "10.0.0.0/8"
+private = true
+
+[[rules]]
+action = "allow"
+private = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cidr_deny_private.evaluate_pre_resolve(&context(&fqdn, None, &[])),
+            PreResolveDecision::NeedsResolution
+        );
+
+        // 4. `deny private = true` scoped to a different `key_id` does NOT shadow `client-a`.
+        let other_key_deny_private = PolicySet::from_toml(
+            r#"
+[[rules]]
+action = "deny"
+key_id = "other-client"
+private = true
+
+[[rules]]
+action = "allow"
+private = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            other_key_deny_private.evaluate_pre_resolve(&context(&fqdn, None, &[])),
+            PreResolveDecision::NeedsResolution
+        );
     }
 }

@@ -1,62 +1,193 @@
-{{- if .Values.client.enabled }}
-{{- $knownClientFields := list "server_addr" "server_addrs" "server_name" "observability_listen" "relay_buffer_size" "handshake_timeout_seconds" "server_connect_retry_delay_millis" "socks_handshake_timeout_seconds" "tcp_open_timeout_seconds" "udp_flow_idle_timeout_seconds" "shutdown_timeout_seconds" "max_pending_open_bytes" "max_socks_connections" "max_buffered_bytes_per_session" "max_buffered_bytes_per_flow" "max_carrier_sessions" "masking" }}
+{{- include "uncrowned-king.validate_chart_toggles" . }}
+{{- $serverEnabled := and (kindIs "map" .Values.server) .Values.server.enabled }}
+{{- $clientEnabled := and (kindIs "map" .Values.client) .Values.client.enabled }}
+{{- if $clientEnabled }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.client.existingSecret "where" "client.existingSecret") }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.client.existingCaSecret "where" "client.existingCaSecret") }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.client.config.observability_listen "where" "client.config.observability_listen") }}
+{{- $clientObsEnabled := not (empty (trim (toString (.Values.client.config.observability_listen | default "")))) }}
+{{- if $clientObsEnabled }}
+{{- include "uncrowned-king.validate_observability_host" (dict "addr" .Values.client.config.observability_listen "where" "client.config.observability_listen") }}
+{{- end }}
+{{- $knownClientFields := list "server_addr" "server_addrs" "server_name" "observability_listen" "relay_buffer_size" "handshake_timeout_seconds" "server_connect_retry_delay_millis" "socks_handshake_timeout_seconds" "tcp_open_timeout_seconds" "udp_flow_idle_timeout_seconds" "shutdown_timeout_seconds" "max_pending_open_bytes" "max_socks_connections" "max_buffered_bytes_per_session" "max_buffered_bytes_per_flow" "max_carrier_sessions" "keep_health_session" "max_session_lifetime_seconds" "stealth" }}
+{{- if and (hasKey .Values.client.config "socks_auth") (not (kindIs "invalid" .Values.client.config.socks_auth)) }}
+{{- if not (kindIs "map" .Values.client.config.socks_auth) }}
+{{- fail "Security error: client.config.socks_auth must be a mapping with username and password" }}
+{{- end }}
+{{- if and .Values.client.existingSecret (not (empty .Values.client.config.socks_auth)) }}
+{{- fail "Security error: do not set client.config.socks_auth in Helm values when client.existingSecret is set; place [socks_auth] in credentials.toml inside the existing Secret instead" }}
+{{- end }}
+{{- end }}
+{{- $rawServerAddr := "" }}
+{{- if and (hasKey .Values.client.config "server_addr") (not (kindIs "invalid" .Values.client.config.server_addr)) }}
+{{- if not (kindIs "string" .Values.client.config.server_addr) }}
+{{- fail "client.config.server_addr must be a string" }}
+{{- end }}
+{{- if ne .Values.client.config.server_addr "" }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" .Values.client.config.server_addr "where" "client.config.server_addr") }}
+{{- $rawServerAddr = .Values.client.config.server_addr }}
+{{- end }}
+{{- end }}
+{{- if and (not $serverEnabled) (empty $rawServerAddr) }}
+{{- fail "Configuration error: client.config.server_addr must be set to a non-empty server endpoint when server.enabled=false and client.enabled=true" }}
+{{- end }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" .Values.client.config.server_name "where" "client.config.server_name") }}
+{{- if and (hasKey .Values.client.config "server_addrs") (not (kindIs "invalid" .Values.client.config.server_addrs)) }}
+{{- if not (kindIs "slice" .Values.client.config.server_addrs) }}
+{{- fail "client.config.server_addrs must be a list of endpoint strings" }}
+{{- end }}
+{{- range $item := .Values.client.config.server_addrs }}
+{{- if not (kindIs "string" $item) }}
+{{- fail "client.config.server_addrs entries must be strings" }}
+{{- end }}
+{{- if or (empty (trim $item)) (ne $item (trim $item)) (mustRegexMatch "[\\r\\n\\x00-\\x1f\\x7f]" $item) }}
+{{- fail "client.config.server_addrs entries must be non-empty single-line strings" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (hasKey .Values.client.config "stealth") (not (kindIs "invalid" .Values.client.config.stealth)) }}
+{{- if not (kindIs "map" .Values.client.config.stealth) }}
+{{- fail (printf "client.config.stealth must be a mapping (got %s)" (kindOf .Values.client.config.stealth)) }}
+{{- end }}
+{{- end }}
+{{- if and (kindIs "map" .Values.client.config.stealth) (not (empty .Values.client.config.stealth)) }}
+{{- $knownClientStealth := list "mode" "fingerprint" "server_public_key" "short_id" "pinned_cert_sha256" "spider_path" }}
+{{- $clientStealth := .Values.client.config.stealth }}
+{{- range $key, $val := $clientStealth }}
+{{- if not (has $key $knownClientStealth) }}
+{{- fail (printf "Unknown client stealth field %q in client.config.stealth (known: mode, fingerprint, server_public_key, short_id, pinned_cert_sha256, spider_path)" $key) }}
+{{- end }}
+{{- end }}
+{{- $rawMode := "" }}
+{{- if and (hasKey $clientStealth "mode") (not (kindIs "invalid" $clientStealth.mode)) }}
+{{- $rawMode = $clientStealth.mode }}
+{{- end }}
+{{- if or (not (kindIs "string" $rawMode)) (not (has $rawMode (list "own_cert" "pinned_self_signed" "reality"))) }}
+{{- fail (printf "client.config.stealth.mode %q must be one of own_cert, pinned_self_signed, reality" (toString $rawMode)) }}
+{{- end }}
+{{- $mode := $rawMode }}
+{{- if or (not (hasKey $clientStealth "server_public_key")) (not (kindIs "string" $clientStealth.server_public_key)) (not (mustRegexMatch "^[0-9a-fA-F]{64}$" $clientStealth.server_public_key)) }}
+{{- fail "client.config.stealth.server_public_key must be exactly 64 hex characters" }}
+{{- end }}
+{{- if and .Values.client.existingSecret (hasKey $clientStealth "short_id") (not (kindIs "invalid" $clientStealth.short_id)) (not (empty (toString $clientStealth.short_id))) }}
+{{- fail "Security error: do not set client.config.stealth.short_id in Helm values when client.existingSecret is set; place short_id in stealth-credentials.toml inside the existing Secret instead" }}
+{{- end }}
+{{- if and (hasKey $clientStealth "fingerprint") (not (kindIs "invalid" $clientStealth.fingerprint)) }}
+{{- include "uncrowned-king.validate_enum" (dict "value" $clientStealth.fingerprint "allowed" (list "chrome" "firefox") "where" "client.config.stealth.fingerprint") }}
+{{- end }}
+{{- if and (hasKey $clientStealth "spider_path") (not (kindIs "invalid" $clientStealth.spider_path)) }}
+{{- if not (kindIs "string" $clientStealth.spider_path) }}
+{{- fail "client.config.stealth.spider_path must be a string" }}
+{{- end }}
+{{- if or (not (hasPrefix "/" $clientStealth.spider_path)) (gt (len $clientStealth.spider_path) 256) (mustRegexMatch "[\\x00-\\x20\\x7f]" $clientStealth.spider_path) }}
+{{- fail "client.config.stealth.spider_path must start with '/', be at most 256 bytes, and contain no whitespace or control characters" }}
+{{- end }}
+{{- end }}
+{{- if hasPrefix "quic://" (lower $rawServerAddr) }}
+{{- fail "client.config.server_addr cannot use quic:// when client.config.stealth is enabled (stealth mode uses TCP/TLS 1.3 only)" }}
+{{- end }}
+{{- if .Values.client.config.server_addrs }}
+{{- range $ep := .Values.client.config.server_addrs }}
+{{- if hasPrefix "quic://" (lower (trim (toString $ep))) }}
+{{- fail "client.config.server_addrs cannot use quic:// when client.config.stealth is enabled (stealth mode uses TCP/TLS 1.3 only)" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (hasKey $clientStealth "pinned_cert_sha256") (not (kindIs "invalid" $clientStealth.pinned_cert_sha256)) }}
+{{- if eq $mode "reality" }}
+{{- fail "client.config.stealth.pinned_cert_sha256 cannot be configured in reality mode" }}
+{{- end }}
+{{- if not (kindIs "slice" $clientStealth.pinned_cert_sha256) }}
+{{- fail "client.config.stealth.pinned_cert_sha256 must be a list of non-empty single-line strings" }}
+{{- end }}
+{{- if empty $clientStealth.pinned_cert_sha256 }}
+{{- fail (printf "client.config.stealth.pinned_cert_sha256 must be non-empty in %s mode" $mode) }}
+{{- end }}
+{{- range $item := $clientStealth.pinned_cert_sha256 }}
+{{- if not (kindIs "string" $item) }}
+{{- fail "client.config.stealth.pinned_cert_sha256 entries must be strings" }}
+{{- end }}
+{{- if eq (trim $item) "" }}
+{{- fail (printf "client.config.stealth.pinned_cert_sha256 must be non-empty in %s mode" $mode) }}
+{{- end }}
+{{- if mustRegexMatch "[\\r\\n]" $item }}
+{{- fail "client.config.stealth.pinned_cert_sha256 entries must be single-line strings" }}
+{{- end }}
+{{- end }}
+{{- else if or (eq $mode "pinned_self_signed") (eq $mode "own_cert") }}
+{{- fail (printf "client.config.stealth.pinned_cert_sha256 must be non-empty in %s mode" $mode) }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "uncrowned-king.client.fullname" . }}-config
+  name: {{ printf "%s-config" (include "uncrowned-king.client.fullname" .) | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
 data:
   client.toml: |
+    {{- /* Root-level non-secret client keys only (no [table] headers, so
+         credentials.toml root keys can be safely appended verbatim before
+         any [socks_auth] or [stealth] table sections). */}}
     {{- /* The default server address follows the configured Service port so a
 non-default server.service.ports.tls.port cannot silently desynchronize the
 dial address from the NetworkPolicy egress rules. */}}
-    {{- $serverPort := .Values.server.service.ports.tls.port | default 443 }}
-    server_addr = "{{ .Values.client.config.server_addr | default (printf "%s.%s.svc.cluster.local:%v" (include "uncrowned-king.server.fullname" .) .Release.Namespace $serverPort) }}"
-    server_name = "{{ .Values.client.config.server_name }}"
+    {{- $serverPort := 443 }}
+    {{- if and $serverEnabled (kindIs "map" .Values.server.service) (kindIs "map" .Values.server.service.ports) (kindIs "map" .Values.server.service.ports.tls) (hasKey .Values.server.service.ports.tls "port") (not (kindIs "invalid" .Values.server.service.ports.tls.port)) }}
+    {{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.tls.port "where" "server.service.ports.tls.port") }}
+    {{- $serverPort = int64 .Values.server.service.ports.tls.port }}
+    {{- end }}
+    {{- $defaultServerAddr := printf "%s.%s.svc.cluster.local:%d" (include "uncrowned-king.server.fullname" .) .Release.Namespace $serverPort }}
+    server_addr = {{ ($rawServerAddr | default $defaultServerAddr) | toJson }}
+    server_name = {{ .Values.client.config.server_name | toJson }}
+    {{- if .Values.client.existingCaSecret }}
     ca_cert_path = "/etc/uncrowned-king/ca/ca.crt"
-    {{- if .Values.client.config.observability_listen }}
-    observability_listen = "{{ .Values.client.config.observability_listen }}"
+    {{- end }}
+    {{- if $clientObsEnabled }}
+    observability_listen = {{ toString .Values.client.config.observability_listen | toJson }}
     {{- end }}
     {{- if .Values.client.config.server_addrs }}
     server_addrs = [
       {{- range .Values.client.config.server_addrs }}
-      "{{ . }}",
+      {{ toString . | toJson }},
       {{- end }}
     ]
     {{- end }}
     {{- range $key, $val := .Values.client.config }}
     {{- if not (has $key $knownClientFields) }}
-    {{- if not (has $key (list "key_id" "secret")) }}
+    {{- if not (has $key (list "key_id" "secret" "socks_auth")) }}
     {{- fail (printf "Unknown client config field %q in client.config" $key) }}
     {{- end }}
     {{- end }}
-    {{- if and (not (has $key (list "server_addr" "server_addrs" "server_name" "observability_listen" "key_id" "secret" "masking"))) (not (kindIs "invalid" $val)) }}
+    {{- if and (not (has $key (list "server_addr" "server_addrs" "server_name" "observability_listen" "key_id" "secret" "socks_auth" "stealth" "keep_health_session"))) (not (kindIs "invalid" $val)) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $val "where" (printf "client.config.%s" $key)) }}
+    {{- if and (eq $key "shutdown_timeout_seconds") (eq (int64 $val) 0) }}
+    {{- fail "Configuration error: client.config.shutdown_timeout_seconds must be >= 1 in Kubernetes deployments (0 requests unbounded drain, which Kubernetes terminationGracePeriodSeconds cannot honor)" }}
+    {{- end }}
     {{ $key }} = {{ int64 $val }}
     {{- end }}
     {{- end }}
-
-    {{- if .Values.client.config.masking }}
-    {{- $knownClientMasking := list "enabled" "prelude_policy" "quic" }}
-    {{- $clientMasking := .Values.client.config.masking }}
-    {{- range $key, $val := $clientMasking }}
-    {{- if not (has $key $knownClientMasking) }}
-    {{- fail (printf "Unknown client masking field %q in client.config.masking (known: enabled, prelude_policy, quic)" $key) }}
+    {{- if and (hasKey .Values.client.config "keep_health_session") (not (kindIs "invalid" .Values.client.config.keep_health_session)) }}
+    {{- include "uncrowned-king.validate_bool" (dict "value" .Values.client.config.keep_health_session "where" "client.config.keep_health_session") }}
+    keep_health_session = {{ .Values.client.config.keep_health_session }}
     {{- end }}
+  {{- if and (kindIs "map" .Values.client.config.stealth) (not (empty .Values.client.config.stealth)) }}
+  {{- $clientStealth := .Values.client.config.stealth }}
+  {{- /* Non-secret stealth settings only; short_id is isolated in the client
+       Secret (`stealth-credentials.toml`) and appended inside [stealth] by
+       stage-config. */}}
+  stealth-public.toml: |
+    [stealth]
+    mode = {{ toString $clientStealth.mode | toJson }}
+    server_public_key = {{ toString $clientStealth.server_public_key | toJson }}
+    {{- if $clientStealth.fingerprint }}
+    fingerprint = {{ toString $clientStealth.fingerprint | toJson }}
     {{- end }}
-    {{- if kindIs "invalid" $clientMasking.enabled }}
-    {{- fail "client.config.masking.enabled must be set explicitly (true or false)" }}
+    {{- if $clientStealth.spider_path }}
+    spider_path = {{ toString $clientStealth.spider_path | toJson }}
     {{- end }}
-    {{- $maskingParts := list (printf "enabled = %v" $clientMasking.enabled) }}
-    {{- if $clientMasking.prelude_policy }}
-    {{- if not (has $clientMasking.prelude_policy (list "fade" "full8" "low7")) }}
-    {{- fail (printf "client.config.masking.prelude_policy %q must be one of fade, full8, low7" $clientMasking.prelude_policy) }}
+    {{- if $clientStealth.pinned_cert_sha256 }}
+    pinned_cert_sha256 = [{{ range $idx, $item := $clientStealth.pinned_cert_sha256 }}{{ if $idx }}, {{ end }}{{ trim (toString $item) | toJson }}{{ end }}]
     {{- end }}
-    {{- $maskingParts = append $maskingParts (printf "prelude_policy = %q" $clientMasking.prelude_policy) }}
-    {{- end }}
-    {{- if not (kindIs "invalid" $clientMasking.quic) }}
-    {{- $maskingParts = append $maskingParts (printf "quic = %v" $clientMasking.quic) }}
-    {{- end }}
-    masking = { {{ join ", " $maskingParts }} }
-    {{- end }}
+  {{- end }}
 {{- end }}

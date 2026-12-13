@@ -1,14 +1,16 @@
 # Example UK server configuration.
 
-listen = "127.0.0.1:9443"
-# Also accept the QUIC carrier on this UDP address (optional). Shares the
-# certificate, key, and uk/1 ALPN below. Remove to run TLS/TCP only.
-quic_listen = "127.0.0.1:9443"
+listen = "127.0.0.1:443"
+# Optional QUIC UDP listener (disabled by default; prefer TCP 443).
+# quic_listen = "127.0.0.1:443"
 observability_listen = "127.0.0.1:9090"
 cert_path = "server-cert.pem"
 key_path = "server-key.pem"
 policy_path = "policy.toml"
 auth_skew_seconds = 30
+# Redact peer IPs (per-process salted hash tag) and omit relayed target
+# destinations from server logs (default: true).
+privacy_log = true
 
 [limits]
 max_pre_auth_bytes = 4096
@@ -38,13 +40,55 @@ replay_cache_max_entries = 65536
 [[credentials]]
 key_id = "local-dev"
 secret = "replace-with-a-long-random-shared-secret"
+# Required when [stealth] is enabled (generate with `uk-server keygen`):
+# short_id = "0123456789abcdef"
 status = "active"
 policy_group = "default"
 
-# Opt-in transport masking for the TLS/TCP carrier. When enabled, every
-# connection must open with a valid authenticated prelude; unauthenticated
-# probes are silently drained and never reach the TLS handshake. Requires a
-# restart to change. The QUIC carrier is not masked yet.
-[masking]
-# enabled = true
-# replay_identities = 16384
+# Opt-in stealth TLS 1.3 carrier (`uk-stealth`). When enabled, clients embed
+# hidden X25519 authentication in `ClientHello.legacy_session_id` and
+# unauthenticated probes are forwarded to `fallback_dest` (in `own_cert` mode,
+# strictly gated by verified backend identity and listed `server_names`).
+# Supported modes: "own_cert", "pinned_self_signed", "reality".
+# Operational notes:
+# - `quic_listen` must remain disabled when `[stealth]` is enabled.
+# - In `own_cert` mode:
+#   * `cert_path`/`key_path` must use an independent UK keypair whose
+#     algorithm-level canonical public key (`CertPublicKeyFingerprint`: RSA `(n, e)`
+#     across `rsaEncryption`/`id-RSASSA-PSS`, ECDSA `P-256`/`P-384`/`P-521`,
+#     Ed25519/Ed448) differs from `fallback_dest` and all `server_names` targets.
+#   * `stealth.server_names` is MANDATORY and non-empty (valid DNS hostnames
+#     only; IP literals are rejected).
+#   * `uk-server` runs full TLS 1.3 identity verification (`CertificateVerify` +
+#     `Server Finished` + WebPKI or `fallback_ca_cert_path` + optional
+#     `fallback_pinned_cert_sha256`) across all resolved `fallback_dest` endpoints
+#     x all `server_names` at startup, `SIGHUP`, and every `(ttl / 3).max(1s)`
+#     (default `fallback_verification_ttl_seconds = 900`, range `5..=3600`).
+#   * Fail-closed zero forwarding (`BlockedUnsafeFallback`): startup conflicts
+#     refuse to start; runtime `Unknown`, intra-generation `Conflicted` (latched
+#     until `SIGHUP` installs a verified distinct keypair), expired TTL, or
+#     probes without a complete TLS `ClientHello` matching `server_names` hold
+#     `/readyz = 503` and close immediately with 0 bytes forwarded
+#     (`uncrowned_king_server_stealth_own_cert_blocked_connections_total`).
+#   * Authorized fallback dials ONLY the verified endpoints for that generation
+#     (no dynamic DNS re-resolution failover; avoid heterogeneous L4 LB VIPs).
+#   * Strict RFC 8446 `own_cert` `fallback_dest` backends must serve RSA
+#     (`rsaEncryption`) or ECDSA P-256/P-384 certificates (matching `HelloChrome_155`).
+# - `StealthReplayCache` is in-memory per process; run a single instance, use
+#   per-instance stealth keys, or enforce L4 source-IP stickiness across replicas.
+# - Setting `xver > 0` with a non-local, non-UDS `fallback_dest` forwards client
+#   source IPs upstream via PROXY protocol (not covered by `privacy_log`;
+#   `uk-server` logs `server.stealth.proxy_protocol_non_local_fallback`).
+# - Pass `uk-server --require-stealth ...` to refuse startup or `SIGHUP` if `[stealth]` is absent.
+# [stealth]
+# mode = "reality"
+# private_key_path = "stealth-server.key"
+# fallback_dest = "cdn.example.com:443"
+# server_names = ["cdn.example.com"]
+# fallback_connect_timeout_seconds = 5
+# fallback_idle_timeout_seconds = 60
+# replay_capacity = 65536
+# # own_cert-only optional fallback verification fields (forbidden in reality / pinned_self_signed):
+# # fallback_ca_cert_path = "fallback-ca.pem"                # hot-reloads on SIGHUP (overrides webpki-roots)
+# # fallback_pinned_cert_sha256 = ["SHA256 Fingerprint=..."] # hot-reloads on SIGHUP (must NOT match UK's leaf cert)
+# # fallback_verification_ttl_seconds = 900                  # range 5..=3600 (restart required)

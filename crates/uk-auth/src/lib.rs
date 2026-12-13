@@ -8,19 +8,91 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, BytesMut};
-use hmac::{Hmac, Mac};
+use hmac::{
+    HmacCore,
+    digest::{
+        KeyInit, Output,
+        core_api::{Buffer, FixedOutputCore, UpdateCore},
+    },
+};
 use rand::RngCore;
 use sha2::Sha256;
 use subtle::{Choice, ConstantTimeEq};
 use thiserror::Error;
 use uk_proto::{ProtocolError, varint};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-type HmacSha256 = Hmac<Sha256>;
+/// Best-effort scrubbed HMAC-SHA256 state wrapper.
+///
+/// `hmac 0.12` does not implement `Drop` or `Zeroize` on `HmacCore<Sha256>`
+/// or its block buffer, and `unsafe_code = "forbid"` prohibits raw volatile
+/// byte writes over opaque third-party structs. Operating directly on
+/// `HmacCore` + `Buffer` keeps the state in-place across finalization so
+/// `Drop` runs on every normal and `?` early-return path, scrubbing the block
+/// buffer via `Zeroize` and overwriting `HmacCore` with a fixed zero-key state
+/// guarded by `std::hint::black_box` against dead-store elimination.
+struct ScrubbedHmac {
+    core: HmacCore<Sha256>,
+    buffer: Buffer<HmacCore<Sha256>>,
+}
+
+impl ScrubbedHmac {
+    fn new_from_slice(secret: &[u8]) -> AuthResult<Self> {
+        let core =
+            HmacCore::<Sha256>::new_from_slice(secret).map_err(|_| AuthError::SecretTooShort)?;
+        Ok(Self {
+            core,
+            buffer: Buffer::<HmacCore<Sha256>>::default(),
+        })
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.buffer
+            .digest_blocks(data, |blocks| self.core.update_blocks(blocks));
+    }
+
+    fn finalize_tag(mut self) -> Zeroizing<[u8; 32]> {
+        let mut raw = Output::<HmacCore<Sha256>>::default();
+        self.core.finalize_fixed_core(&mut self.buffer, &mut raw);
+        let mut tag = Zeroizing::new([0_u8; 32]);
+        tag.copy_from_slice(&raw);
+        raw.as_mut_slice().zeroize();
+        tag
+    }
+
+    fn verify_tag(self, expected: &[u8; 32]) -> AuthResult<()> {
+        let computed = self.finalize_tag();
+        if bool::from(computed.as_slice().ct_eq(expected.as_slice())) {
+            Ok(())
+        } else {
+            Err(AuthError::InvalidTag)
+        }
+    }
+
+    fn scrub(&mut self) {
+        self.buffer.reset();
+        self.buffer.pad_with_zeros().as_mut_slice().zeroize();
+        self.buffer.reset();
+        if let Ok(zeroed) = HmacCore::<Sha256>::new_from_slice(&[0_u8; 64]) {
+            self.core = zeroed;
+        }
+        std::hint::black_box((&mut self.core, &mut self.buffer));
+    }
+}
+
+impl Drop for ScrubbedHmac {
+    fn drop(&mut self) {
+        self.scrub();
+    }
+}
 
 const AUTH_LABEL: &[u8] = b"UK-AUTH-v1";
-/// TLS/QUIC exporter label used by UK authentication.
+const AUTH_V3_C2S_LABEL: &[u8] = b"UK-AUTH-v3-C2S";
+const AUTH_V3_S2C_LABEL: &[u8] = b"UK-AUTH-v3-S2C";
+/// TLS/QUIC exporter label used by UK v1/v2 authentication.
 pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-UK-v1";
+/// TLS 1.3 exporter label used by UK v3 stealth authentication.
+pub const EXPORTER_LABEL_V3: &[u8] = b"EXPORTER-UK-v3";
 /// Maximum accepted key id length.
 pub const MAX_KEY_ID_LEN: usize = 64;
 /// Minimum accepted shared secret length in bytes.
@@ -586,8 +658,8 @@ pub fn compute_auth_tag(
         client_time,
         client_capabilities,
     )?;
-    let bytes = mac.finalize().into_bytes();
-    Ok(bytes.into())
+    let tag = mac.finalize_tag();
+    Ok(*tag)
 }
 
 /// Verifies an authentication response and records the nonce pair in the replay cache.
@@ -670,8 +742,7 @@ pub fn verify_auth_response_stateless<'a>(
         response.client_time,
         &response.client_capabilities,
     )?
-    .verify_slice(&response.tag)
-    .map_err(|_| AuthError::InvalidTag);
+    .verify_tag(&response.tag);
 
     let credential = matched.ok_or(AuthError::UnknownKey)?;
     credential.validate_auth_material()?;
@@ -731,6 +802,269 @@ fn verify_auth_response_credential<'a>(
     Ok(credential)
 }
 
+/// Client-speaks-first v3 authentication payload bound strictly to the TLS 1.3
+/// exporter (`EXPORTER-UK-v3`), eliminating server-speaks-first `AUTH_CHALLENGE`.
+#[derive(Clone)]
+pub struct AuthResponseV3 {
+    /// Opaque key id.
+    pub key_id: Vec<u8>,
+    /// 32-byte client nonce for defense-in-depth replay protection.
+    pub client_nonce: [u8; 32],
+    /// Client Unix timestamp in seconds.
+    pub client_time: u64,
+    /// Client capability bytes.
+    pub client_capabilities: Vec<u8>,
+    /// 32-byte HMAC-SHA256 tag over `"UK-AUTH-v3-C2S" || exporter_32 || prefix`.
+    pub tag: [u8; 32],
+}
+
+impl PartialEq for AuthResponseV3 {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.tag.as_slice().ct_eq(other.tag.as_slice()))
+            && self.key_id == other.key_id
+            && self.client_nonce == other.client_nonce
+            && self.client_time == other.client_time
+            && self.client_capabilities == other.client_capabilities
+    }
+}
+
+impl Eq for AuthResponseV3 {}
+
+impl fmt::Debug for AuthResponseV3 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthResponseV3")
+            .field("key_id", &self.key_id)
+            .field("client_nonce", &"<redacted>")
+            .field("client_time", &self.client_time)
+            .field("client_capabilities", &self.client_capabilities)
+            .field("tag", &"<redacted>")
+            .finish()
+    }
+}
+
+impl AuthResponseV3 {
+    /// Builds and signs a fresh v3 client-speaks-first authentication payload.
+    pub fn new(
+        key_id: impl Into<Vec<u8>>,
+        secret: &[u8],
+        exporter_32: &[u8; 32],
+        client_time: u64,
+        client_capabilities: Vec<u8>,
+    ) -> AuthResult<Self> {
+        let key_id = key_id.into();
+        validate_key_id(&key_id)?;
+        validate_shared_secret(secret)?;
+        let mut client_nonce = [0_u8; 32];
+        rand::thread_rng().fill_bytes(&mut client_nonce);
+        let mac = auth_v3_c2s_mac(
+            secret,
+            exporter_32,
+            &key_id,
+            &client_nonce,
+            client_time,
+            &client_capabilities,
+        )?;
+        let tag = mac.finalize_tag();
+        Ok(Self {
+            key_id,
+            client_nonce,
+            client_time,
+            client_capabilities,
+            tag: *tag,
+        })
+    }
+
+    /// Encodes this v3 response as an `AUTH_RESPONSE` payload.
+    pub fn encode(&self, dst: &mut impl BufMut) -> AuthResult<()> {
+        validate_key_id(&self.key_id)?;
+        validate_capabilities_len(self.client_capabilities.len())?;
+        varint::encode(self.key_id.len() as u64, dst)?;
+        dst.put_slice(&self.key_id);
+        dst.put_slice(&self.client_nonce);
+        dst.put_u64(self.client_time);
+        varint::encode(self.client_capabilities.len() as u64, dst)?;
+        dst.put_slice(&self.client_capabilities);
+        dst.put_slice(&self.tag);
+        Ok(())
+    }
+
+    /// Decodes a v3 `AUTH_RESPONSE` payload with pre-allocation bounds checks.
+    pub fn decode(src: &mut impl Buf) -> AuthResult<Self> {
+        let decoded = AuthResponse::decode(src)?;
+        Ok(Self {
+            key_id: decoded.key_id,
+            client_nonce: decoded.client_nonce,
+            client_time: decoded.client_time,
+            client_capabilities: decoded.client_capabilities,
+            tag: decoded.tag,
+        })
+    }
+}
+
+/// Server mutual authentication acknowledgement (`FrameType::AuthAck`, 32 bytes).
+///
+/// Binds the server's shared secret to both the TLS 1.3 exporter and the
+/// client's authentication tag: `HMAC-SHA256(secret, "UK-AUTH-v3-S2C" || exporter_32 || client_tag)`.
+#[derive(Clone, Copy)]
+pub struct AuthAck {
+    /// 32-byte server-to-client mutual authentication tag.
+    pub tag: [u8; 32],
+}
+
+impl PartialEq for AuthAck {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.tag.ct_eq(&other.tag))
+    }
+}
+
+impl Eq for AuthAck {}
+
+impl fmt::Debug for AuthAck {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthAck")
+            .field("tag", &"<redacted>")
+            .finish()
+    }
+}
+
+impl AuthAck {
+    /// Computes the server-to-client mutual `AUTH_ACK` tag.
+    pub fn compute(
+        secret: &[u8],
+        exporter_32: &[u8; 32],
+        client_tag: &[u8; 32],
+    ) -> AuthResult<Self> {
+        let mac = auth_v3_s2c_mac(secret, exporter_32, client_tag)?;
+        let tag = mac.finalize_tag();
+        Ok(Self { tag: *tag })
+    }
+
+    /// Verifies this `AUTH_ACK` in constant time against `secret`, `exporter_32`,
+    /// and the client's `client_tag`.
+    pub fn verify(
+        &self,
+        secret: &[u8],
+        exporter_32: &[u8; 32],
+        client_tag: &[u8; 32],
+    ) -> AuthResult<()> {
+        auth_v3_s2c_mac(secret, exporter_32, client_tag)?.verify_tag(&self.tag)
+    }
+
+    /// Encodes the 32-byte `AUTH_ACK` payload.
+    pub fn encode(&self, dst: &mut impl BufMut) {
+        dst.put_slice(&self.tag);
+    }
+
+    /// Decodes an exact 32-byte `AUTH_ACK` payload.
+    pub fn decode(src: &mut impl Buf) -> AuthResult<Self> {
+        if src.remaining() != 32 {
+            return Err(AuthError::InvalidPayload("auth ack must be 32 bytes"));
+        }
+        let mut tag = [0_u8; 32];
+        src.copy_to_slice(&mut tag);
+        Ok(Self { tag })
+    }
+}
+
+/// Verifies a v3 client-speaks-first authentication response statelessly in
+/// constant time (with dummy HMAC fallback for unknown `key_id`).
+pub fn verify_auth_response_v3_stateless<'a>(
+    credentials: &'a [Credential],
+    exporter_32: &[u8; 32],
+    response: &AuthResponseV3,
+    now: u64,
+    allowed_skew: Duration,
+) -> AuthResult<&'a Credential> {
+    let matched = find_credential(credentials, &response.key_id);
+    let secret = matched
+        .filter(|credential| credential.validate_auth_material().is_ok())
+        .map_or_else(
+            || dummy_secret().as_slice(),
+            |credential| credential.secret.as_slice(),
+        );
+    let tag_matches = auth_v3_c2s_mac(
+        secret,
+        exporter_32,
+        &response.key_id,
+        &response.client_nonce,
+        response.client_time,
+        &response.client_capabilities,
+    )?
+    .verify_tag(&response.tag);
+
+    let credential = matched.ok_or(AuthError::UnknownKey)?;
+    credential.validate_auth_material()?;
+    tag_matches?;
+
+    if !credential.is_active_at(now) {
+        return Err(AuthError::CredentialNotActive);
+    }
+    if !timestamp_within_skew(response.client_time, now, allowed_skew) {
+        return Err(AuthError::ClockSkew);
+    }
+    Ok(credential)
+}
+
+/// Verifies a v3 authentication response, records `(exporter_32, client_nonce)`
+/// into `replay_cache`, and returns `(AuthenticatedIdentity, AuthAck)`.
+pub fn verify_auth_response_v3_with_ack(
+    credentials: &[Credential],
+    exporter_32: &[u8; 32],
+    response: &AuthResponseV3,
+    now: u64,
+    allowed_skew: Duration,
+    replay_cache: &mut ReplayCache,
+) -> AuthResult<(AuthenticatedIdentity, AuthAck)> {
+    let credential =
+        verify_auth_response_v3_stateless(credentials, exporter_32, response, now, allowed_skew)?;
+    replay_cache.check_and_insert(*exporter_32, response.client_nonce)?;
+    let ack = AuthAck::compute(&credential.secret, exporter_32, &response.tag)?;
+    Ok((AuthenticatedIdentity::from(credential), ack))
+}
+
+fn auth_v3_c2s_mac(
+    secret: &[u8],
+    exporter_32: &[u8; 32],
+    key_id: &[u8],
+    client_nonce: &[u8; 32],
+    client_time: u64,
+    client_capabilities: &[u8],
+) -> AuthResult<ScrubbedHmac> {
+    validate_shared_secret(secret)?;
+    let key_id_len_error = validate_key_id(key_id).err();
+    let mut mac = ScrubbedHmac::new_from_slice(secret)?;
+    mac.update(AUTH_V3_C2S_LABEL);
+    mac.update(exporter_32);
+    mac.update(&encoded_response_prefix(
+        key_id,
+        client_nonce,
+        client_time,
+        client_capabilities,
+    )?);
+    match key_id_len_error {
+        Some(err) => {
+            let _ = mac.finalize_tag();
+            Err(err)
+        }
+        None => Ok(mac),
+    }
+}
+
+fn auth_v3_s2c_mac(
+    secret: &[u8],
+    exporter_32: &[u8; 32],
+    client_tag: &[u8; 32],
+) -> AuthResult<ScrubbedHmac> {
+    validate_shared_secret(secret)?;
+    let mut mac = ScrubbedHmac::new_from_slice(secret)?;
+    mac.update(AUTH_V3_S2C_LABEL);
+    mac.update(exporter_32);
+    mac.update(client_tag);
+    Ok(mac)
+}
+
 /// Finds the credential for `key_id` without leaking its bytes through timing.
 ///
 /// Every configured credential is inspected and every key id is compared in
@@ -777,9 +1111,9 @@ fn pad_key_id_for_ct(key_id: &[u8]) -> [u8; MAX_KEY_ID_LEN + 8] {
 fn dummy_secret() -> &'static Zeroizing<Vec<u8>> {
     static DUMMY_SECRET: OnceLock<Zeroizing<Vec<u8>>> = OnceLock::new();
     DUMMY_SECRET.get_or_init(|| {
-        let mut secret = vec![0_u8; MIN_SECRET_LEN];
+        let mut secret = Zeroizing::new(vec![0_u8; MIN_SECRET_LEN]);
         rand::thread_rng().fill_bytes(&mut secret);
-        Zeroizing::new(secret)
+        secret
     })
 }
 
@@ -791,14 +1125,14 @@ fn auth_mac(
     client_nonce: &[u8; 32],
     client_time: u64,
     client_capabilities: &[u8],
-) -> AuthResult<HmacSha256> {
+) -> AuthResult<ScrubbedHmac> {
     validate_shared_secret(secret)?;
     // A malformed key id still pays for the full MAC before the cheap length
     // error surfaces, mirroring the unknown-key-id dummy path: the wire
     // decoder can never produce such a key id, so this only removes a
     // behavioral divergence for hand-constructed responses.
     let key_id_len_error = validate_key_id(key_id).err();
-    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| AuthError::SecretTooShort)?;
+    let mut mac = ScrubbedHmac::new_from_slice(secret)?;
     mac.update(AUTH_LABEL);
     mac.update(exporter_32);
     mac.update(&encoded_challenge_payload(challenge)?);
@@ -809,7 +1143,10 @@ fn auth_mac(
         client_capabilities,
     )?);
     match key_id_len_error {
-        Some(err) => Err(err),
+        Some(err) => {
+            let _ = mac.finalize_tag();
+            Err(err)
+        }
         None => Ok(mac),
     }
 }
@@ -835,9 +1172,15 @@ impl std::ops::Deref for ZeroOnDrop {
     }
 }
 
+impl std::ops::DerefMut for ZeroOnDrop {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl Drop for ZeroOnDrop {
     fn drop(&mut self) {
-        self.0.fill(0);
+        self.0.as_mut().zeroize();
     }
 }
 
@@ -851,9 +1194,9 @@ fn encoded_challenge_payload(challenge: &AuthChallenge) -> AuthResult<ZeroOnDrop
         + challenge.server_capabilities.len()
         + varint::encoded_len(challenge.limits.len() as u64)?
         + challenge.limits.len();
-    let mut payload = BytesMut::with_capacity(capacity);
-    challenge.encode(&mut payload)?;
-    Ok(ZeroOnDrop(payload))
+    let mut payload = ZeroOnDrop(BytesMut::with_capacity(capacity));
+    challenge.encode(&mut *payload)?;
+    Ok(payload)
 }
 
 fn encoded_response_prefix(
@@ -870,14 +1213,14 @@ fn encoded_response_prefix(
         + 8
         + varint::encoded_len(client_capabilities.len() as u64)?
         + client_capabilities.len();
-    let mut payload = BytesMut::with_capacity(capacity);
-    varint::encode(key_id.len() as u64, &mut payload)?;
+    let mut payload = ZeroOnDrop(BytesMut::with_capacity(capacity));
+    varint::encode(key_id.len() as u64, &mut *payload)?;
     payload.put_slice(key_id);
     payload.put_slice(client_nonce);
     payload.put_u64(client_time);
-    varint::encode(client_capabilities.len() as u64, &mut payload)?;
+    varint::encode(client_capabilities.len() as u64, &mut *payload)?;
     payload.put_slice(client_capabilities);
-    Ok(ZeroOnDrop(payload))
+    Ok(payload)
 }
 
 /// Validates that a key id can be represented on the wire.
@@ -945,11 +1288,11 @@ fn is_single_repeated_byte(secret: &[u8]) -> bool {
 
 /// Counts how many distinct byte values appear in `secret`.
 fn distinct_byte_count(secret: &[u8]) -> usize {
-    let mut seen = [false; 256];
+    let mut seen = Zeroizing::new([0_u8; 256]);
     for &byte in secret {
-        seen[usize::from(byte)] = true;
+        seen[usize::from(byte)] = 1;
     }
-    seen.into_iter().filter(|&was_seen| was_seen).count()
+    seen.iter().filter(|&&was_seen| was_seen != 0).count()
 }
 
 /// Maximum length in bytes accepted for auth capability and limits payloads.
@@ -1020,7 +1363,6 @@ fn unix_seconds_since_epoch(time: SystemTime) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroize::Zeroize;
 
     fn fixture() -> (Credential, [u8; 32], AuthChallenge, AuthResponse) {
         let credential = Credential::active(
@@ -2198,5 +2540,118 @@ mod tests {
             assert!(distinct_byte_count(&raw) >= MIN_PLAUSIBLE_DISTINCT_SECRET_BYTES);
             assert!(distinct_byte_count(&hex) >= MIN_PLAUSIBLE_DISTINCT_SECRET_BYTES);
         }
+    }
+
+    #[test]
+    fn v3_mutual_auth_roundtrip_and_tamper_rejection() {
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let cred = Credential::active(b"alice", secret.to_vec()).unwrap();
+        let exporter = [0x42_u8; 32];
+        let now = 1_750_000_000_u64;
+
+        let req = AuthResponseV3::new(b"alice", secret, &exporter, now, Vec::new()).unwrap();
+        let mut wire = BytesMut::new();
+        req.encode(&mut wire).unwrap();
+        let mut cursor = wire.freeze();
+        let decoded = AuthResponseV3::decode(&mut cursor).unwrap();
+        assert_eq!(decoded, req);
+
+        let mut replay = ReplayCache::default();
+        let (identity, ack) = verify_auth_response_v3_with_ack(
+            std::slice::from_ref(&cred),
+            &exporter,
+            &decoded,
+            now,
+            Duration::from_secs(30),
+            &mut replay,
+        )
+        .unwrap();
+        assert_eq!(identity.key_id, b"alice");
+
+        // Server mutual auth ack roundtrip & verification
+        let mut ack_buf = BytesMut::new();
+        ack.encode(&mut ack_buf);
+        let mut ack_cursor = ack_buf.freeze();
+        let ack_decoded = AuthAck::decode(&mut ack_cursor).unwrap();
+        assert_eq!(ack_decoded, ack);
+        ack_decoded.verify(secret, &exporter, &req.tag).unwrap();
+
+        // Wrong exporter or tampered client tag must fail AuthAck verification
+        let mut wrong_exporter = exporter;
+        wrong_exporter[0] ^= 1;
+        assert_eq!(
+            ack_decoded.verify(secret, &wrong_exporter, &req.tag),
+            Err(AuthError::InvalidTag)
+        );
+        let mut wrong_client_tag = req.tag;
+        wrong_client_tag[0] ^= 1;
+        assert_eq!(
+            ack_decoded.verify(secret, &exporter, &wrong_client_tag),
+            Err(AuthError::InvalidTag)
+        );
+
+        // Replay of same (exporter, client_nonce) must be rejected
+        assert_eq!(
+            verify_auth_response_v3_with_ack(
+                &[cred],
+                &exporter,
+                &decoded,
+                now,
+                Duration::from_secs(30),
+                &mut replay,
+            ),
+            Err(AuthError::Replay)
+        );
+    }
+
+    #[test]
+    fn zero_on_drop_wipes_encoded_prefix_with_zeroize() {
+        let mut buf = ZeroOnDrop(BytesMut::from(&b"sensitive-nonce-prefix"[..]));
+        assert_eq!(&buf[..], b"sensitive-nonce-prefix");
+        buf.as_mut().zeroize();
+        assert!(buf.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn scrubbed_hmac_matches_reference_and_wipes_buffer_and_core_on_scrub() {
+        use hmac::Mac as _;
+
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let message = b"uncrowned-king-scrubbed-hmac-test-message";
+
+        // Matches standard `hmac::Hmac<Sha256>` output bit-for-bit.
+        let mut reference = <hmac::Hmac<Sha256> as hmac::Mac>::new_from_slice(secret).unwrap();
+        reference.update(message);
+        let expected: [u8; 32] = reference.finalize().into_bytes().into();
+
+        let mut scrubbed = ScrubbedHmac::new_from_slice(secret).unwrap();
+        scrubbed.update(message);
+        let actual = scrubbed.finalize_tag();
+        assert_eq!(*actual, expected);
+
+        let mut verify_ok = ScrubbedHmac::new_from_slice(secret).unwrap();
+        verify_ok.update(message);
+        assert_eq!(verify_ok.verify_tag(&expected), Ok(()));
+
+        let mut tampered = expected;
+        tampered[0] ^= 0x80;
+        let mut verify_bad = ScrubbedHmac::new_from_slice(secret).unwrap();
+        verify_bad.update(message);
+        assert_eq!(verify_bad.verify_tag(&tampered), Err(AuthError::InvalidTag));
+
+        // Explicit scrub clears pending block buffer bytes and replaces keyed
+        // `HmacCore` state with the fixed all-zero-key state.
+        let mut dirty = ScrubbedHmac::new_from_slice(secret).unwrap();
+        dirty.update(b"partial-secret-adjacent-block");
+        dirty.scrub();
+        assert_eq!(dirty.buffer.get_pos(), 0);
+        assert!(dirty.buffer.pad_with_zeros().iter().all(|&byte| byte == 0));
+
+        let mut zero_ref = <hmac::Hmac<Sha256> as hmac::Mac>::new_from_slice(&[0_u8; 64]).unwrap();
+        zero_ref.update(b"post-scrub");
+        let zero_expected: [u8; 32] = zero_ref.finalize().into_bytes().into();
+        dirty.buffer.reset();
+        dirty.update(b"post-scrub");
+        assert_eq!(*dirty.finalize_tag(), zero_expected);
     }
 }

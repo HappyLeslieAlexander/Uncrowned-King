@@ -18,91 +18,11 @@ use std::{net::IpAddr, time::Duration};
 
 use bytes::Bytes;
 use uk_auth::{AuthChallenge, AuthError, AuthResponse, ReplayCache};
-use uk_mask::{ReplayDecision, ReplayRegistry, Replayed};
 use uk_policy::{Cidr, PolicyContext, PolicyDecision, PolicySet};
 use uk_proto::{
     Frame, FrameHeader, FrameIoError, FrameLimits, ProtocolError, Settings, Target, TcpOpen,
     read_frame, varint,
 };
-
-// =========================================================================
-// FINDING-01: uk-mask ReplayEntry::advance Bit Shift Inversion
-// =========================================================================
-
-#[test]
-fn test_poc_finding_01_replay_advance_bitshift_inversion() {
-    let mut registry = ReplayRegistry::new(16);
-    let identity = 0xbeef_u64;
-
-    // Step 1: Commit initial counter 100
-    assert_eq!(registry.commit(identity, 100), ReplayDecision::Accepted);
-    assert_eq!(
-        registry.commit(identity, 100),
-        ReplayDecision::Rejected(Replayed::Duplicate)
-    );
-
-    // Step 2: Client advances to counter 105
-    assert_eq!(registry.commit(identity, 105), ReplayDecision::Accepted);
-
-    // Step 3: Replay counter 100.
-    // Invariant: Distance is 105 - 100 = 5 (< REPLAY_WINDOW). Counter 100 was already seen.
-    // Invariant requirement: ReplayDecision::Rejected(Replayed::Duplicate).
-    let replay_decision = registry.commit(identity, 100);
-
-    // Hardened invariant verification:
-    assert_eq!(
-        replay_decision,
-        ReplayDecision::Rejected(Replayed::Duplicate),
-        "Hardened invariant: Counter 100 must be rejected as duplicate after advancing to counter 105"
-    );
-}
-
-// =========================================================================
-// FINDING-02: uk-server SIGHUP Reload Drops QUIC Masked MTU Cap
-// =========================================================================
-
-#[test]
-fn test_poc_finding_02_sighup_reload_drops_quic_masked_mtu_cap() {
-    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let cert_resolver = std::sync::Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
-    let tls_config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_cert_resolver(cert_resolver);
-
-    // 1. Initial startup config with masked: true
-    let startup_quic = uk_server::quic::server_config_with_transport_params_masked(
-        tls_config.clone(),
-        Some(Duration::from_secs(30)),
-        1024 * 1024,
-        1024 * 1024,
-        true, // masked: true
-    )
-    .unwrap();
-    let startup_debug = format!("{startup_quic:?}");
-    assert!(
-        startup_debug.contains("upper_bound: 1440"),
-        "Startup QUIC config must cap MTU discovery at 1440"
-    );
-
-    // 2. SIGHUP reload config as built by apply_security_reload (line 840)
-    let reloaded_quic = uk_server::quic::server_config_with_transport_params_masked(
-        tls_config,
-        Some(Duration::from_secs(30)),
-        1024 * 1024,
-        1024 * 1024,
-        true, // masked: true preserved during reload
-    )
-    .unwrap();
-    let reloaded_debug = format!("{reloaded_quic:?}");
-
-    // Invariant: Must cap MTU discovery at 1440
-    assert!(
-        reloaded_debug.contains("upper_bound: 1440"),
-        "Hardened invariant: SIGHUP reload must preserve the 1440 MTU upper bound on masked QUIC"
-    );
-}
 
 // =========================================================================
 // FINDING-03: uk-proto Control Frame Unchecked Payload Length

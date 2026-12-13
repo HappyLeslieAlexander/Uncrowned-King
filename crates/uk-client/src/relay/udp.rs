@@ -8,7 +8,7 @@ use std::{
 use bytes::Bytes;
 use tokio::{
     io::AsyncReadExt,
-    net::{TcpStream, UdpSocket},
+    net::UdpSocket,
     sync::{mpsc, watch},
     task::JoinSet,
     time,
@@ -19,12 +19,15 @@ use uk_proto::{
     is_client_initiated_flow_id,
 };
 
-use super::carrier::validate_flow_status;
+use super::carrier::{
+    is_cancelled_carrier_write_error, sleep_until_optional_deadline, validate_flow_status,
+};
 use super::context::{
     AnyError, BufferedFlowFrame, ClientFlow, ClientFlowRoute, ClientSessionBufferControl,
-    FlowProtocol, OpenOutcome, UDP_ASSOCIATION_BUFFER_SIZE, UDP_SEND_ATTEMPTS,
+    FlowProtocol, FlowRouteState, LocalSocksStream, OpenOutcome, ShutdownSignal,
+    UDP_ASSOCIATION_BUFFER_SIZE, UDP_SEND_ATTEMPTS, wait_for_shutdown_signal,
 };
-use super::session_manager::{ClientSession, ClientSessionManager};
+use super::session_manager::{ClientSession, ClientSessionManager, UdpDatagramTooLargeError};
 use crate::{
     observability::{ClientMetrics, RelayDirection, RelayProtocol},
     socks5,
@@ -39,6 +42,13 @@ use crate::{
 /// rather than growing memory.
 pub(crate) const UDP_TARGET_QUEUE_CAPACITY: usize = 8;
 
+/// Hard upper bound on distinct target workers tracked concurrently by a single
+/// SOCKS5 `UDP ASSOCIATE` session.
+///
+/// Prevents a single SOCKS5 connection from spawning unbounded worker tasks or
+/// leaking `senders` map entries when spraying datagrams to distinct targets.
+pub(crate) const MAX_UDP_ASSOCIATION_TARGETS: usize = 256;
+
 /// Upper bound on how long association teardown waits for workers to close
 /// their flows cleanly before aborting stragglers. Worker waits are already
 /// internally bounded (open timeout, carrier write timeout); this is the
@@ -52,12 +62,17 @@ pub(crate) struct UdpAssociation {
     pub(crate) client_endpoint: UdpClientEndpoint,
     /// Feed side of each target's bounded outbound queue.
     pub(crate) senders: HashMap<Target, mpsc::Sender<Bytes>>,
+    /// Hard cap on concurrent target workers for this association.
+    pub(crate) max_targets: usize,
     /// One worker per seen target; each worker owns that target's UK flow and
-    /// its inbound relay task.
-    workers: JoinSet<()>,
+    /// its inbound relay task, returning its target key on exit for immediate
+    /// `senders` cleanup.
+    workers: JoinSet<Target>,
     /// Fires when the association ends (listener shutdown or SOCKS control
-    /// disconnect): cancels in-flight opens and stops every worker.
-    closed_tx: watch::Sender<bool>,
+    /// disconnect), carrying the bounded close-write deadline so workers
+    /// cancel in-flight opens and send best-effort `UDP_CLOSE` without
+    /// outliving shutdown or poisoning healthy shared carriers.
+    closed_tx: watch::Sender<ShutdownSignal>,
     pub(crate) metrics: Arc<ClientMetrics>,
 }
 
@@ -103,8 +118,11 @@ pub(crate) async fn deliver_inbound_udp_datagram(
     }
 }
 
-/// Routes an inbound UDP datagram to its flow queue without ever mutating the
-/// flow table. Returns `true` when the payload was enqueued.
+/// Routes an inbound UDP datagram to its open flow queue without ever mutating
+/// the flow table. Datagrams arriving while a flow is still opening (before the
+/// reliable stream `UDP_DATA(empty)` acknowledgement completes) are silently
+/// dropped so unordered QUIC datagrams can never disrupt or spoof `UDP_OPEN`.
+/// Returns `true` when the payload was enqueued.
 pub(crate) fn route_inbound_datagram(
     flow_id: u64,
     payload: Bytes,
@@ -119,7 +137,7 @@ pub(crate) fn route_inbound_datagram(
     let Some(route) = flows.get(&flow_id) else {
         return false;
     };
-    if !matches!(route.protocol, FlowProtocol::Udp) {
+    if !matches!(route.protocol, FlowProtocol::Udp) || route.state != FlowRouteState::Open {
         return false;
     }
     let Ok(frame) = Frame::new(FrameType::UdpData, 0, flow_id, payload) else {
@@ -139,19 +157,26 @@ pub(crate) fn route_inbound_datagram(
 
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn relay_udp_association(
-    mut local: TcpStream,
+    mut local: LocalSocksStream,
     sessions: Arc<ClientSessionManager>,
     client_endpoint: socks5::SocksEndpoint,
-    mut shutdown_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<ShutdownSignal>,
 ) -> Result<(), AnyError> {
-    if *shutdown_rx.borrow() {
+    if shutdown_rx.borrow().is_shutting_down() {
+        return Ok(());
+    }
+    if local.is_unix() {
+        warn!(
+            event = "socks5.udp_associate.rejected_unix_socket",
+            "rejecting SOCKS5 UDP ASSOCIATE on Unix domain socket listener to preserve 0600 local-user isolation"
+        );
+        socks5::send_reply(&mut local, socks5::Reply::CommandNotSupported).await?;
         return Ok(());
     }
 
     let supports_udp_relay = tokio::select! {
         result = sessions.supports_udp_relay() => result,
-        changed = shutdown_rx.changed() => {
-            let _ = changed;
+        _ = wait_for_shutdown_signal(&mut shutdown_rx) => {
             return Ok(());
         }
     };
@@ -172,8 +197,8 @@ pub(crate) async fn relay_udp_association(
 
     // The association is only ever usable by the host that opened this control
     // connection, so pin the accepted datagram source to its IP.
-    let control_peer_ip = local.peer_addr()?.ip();
-    let bind_addr = udp_association_bind_addr(local.local_addr()?);
+    let (control_peer_ip, control_local_addr) = local.udp_control_addrs()?;
+    let bind_addr = udp_association_bind_addr(control_local_addr);
     let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
     let bound_endpoint = socks5::SocksEndpoint::from(socket.local_addr()?);
     socks5::send_reply_with_endpoint(&mut local, socks5::Reply::Succeeded, &bound_endpoint).await?;
@@ -189,11 +214,16 @@ pub(crate) async fn relay_udp_association(
     let mut udp_buf = vec![0_u8; UDP_ASSOCIATION_BUFFER_SIZE].into_boxed_slice();
     let mut tcp_buf = [0_u8; 1];
     let mut termination_error = None;
+    let mut shutdown_deadline = None;
 
     loop {
+        if let ShutdownSignal::ShuttingDown(deadline) = *shutdown_rx.borrow() {
+            shutdown_deadline = deadline;
+            break;
+        }
         tokio::select! {
-            changed = shutdown_rx.changed() => {
-                let _ = changed;
+            signal = wait_for_shutdown_signal(&mut shutdown_rx) => {
+                shutdown_deadline = signal.flatten();
                 break;
             }
             read = local.read(&mut tcp_buf) => {
@@ -232,12 +262,24 @@ pub(crate) async fn relay_udp_association(
                 }
             }
             joined = association.workers.join_next(), if !association.workers.is_empty() => {
-                let _ = joined;
+                match joined {
+                    Some(Ok(ended_target)) => association.reap_ended_worker(&ended_target),
+                    Some(Err(err)) => {
+                        warn!(
+                            event = "socks5.udp_associate.worker_task_error",
+                            error = %err
+                        );
+                    }
+                    None => {}
+                }
+                association.reap_finished_workers();
             }
         }
     }
 
-    association.close().await;
+    association
+        .close_until_watching_shutdown(shutdown_deadline, &mut shutdown_rx)
+        .await;
     if let Some(err) = termination_error {
         Err(err)
     } else {
@@ -253,16 +295,56 @@ impl UdpAssociation {
         control_peer_ip: IpAddr,
         metrics: Arc<ClientMetrics>,
     ) -> Self {
-        let (closed_tx, _) = watch::channel(false);
+        let (closed_tx, _) = watch::channel(ShutdownSignal::Running);
         Self {
             socket,
             idle_timeout,
             client_endpoint: UdpClientEndpoint::new(client_endpoint, control_peer_ip),
             senders: HashMap::new(),
+            max_targets: MAX_UDP_ASSOCIATION_TARGETS,
             workers: JoinSet::new(),
             closed_tx,
             metrics,
         }
+    }
+
+    pub(crate) fn reap_ended_worker(&mut self, target: &Target) {
+        if self
+            .senders
+            .get(target)
+            .is_some_and(mpsc::Sender::is_closed)
+        {
+            self.senders.remove(target);
+        }
+    }
+
+    /// Non-blockingly drains all already-completed target worker tasks from
+    /// `self.workers` and prunes their closed `self.senders` entries so high-
+    /// rate datagram churn cannot accumulate unreaped `JoinHandle`s in RAM.
+    pub(crate) fn reap_finished_workers(&mut self) {
+        while let Some(joined) = self.workers.try_join_next() {
+            match joined {
+                Ok(ended_target) => self.reap_ended_worker(&ended_target),
+                Err(err) => {
+                    warn!(
+                        event = "socks5.udp_associate.worker_task_error",
+                        error = %err
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub(crate) fn update_max_targets(&mut self, session_max_udp_flows: u64) {
+        let cap = usize::try_from(session_max_udp_flows)
+            .unwrap_or(MAX_UDP_ASSOCIATION_TARGETS)
+            .clamp(1, MAX_UDP_ASSOCIATION_TARGETS);
+        self.max_targets = cap;
     }
 
     /// Validates, screens and enqueues one datagram from the SOCKS client.
@@ -277,7 +359,7 @@ impl UdpAssociation {
         packet: &[u8],
         sessions: &Arc<ClientSessionManager>,
     ) -> Result<(), AnyError> {
-        if !self.accept_client_endpoint(peer) {
+        if !self.client_endpoint.permits(peer) {
             debug!(event = "socks5.udp_associate.peer_ignored", peer = %peer);
             return Ok(());
         }
@@ -290,12 +372,18 @@ impl UdpAssociation {
             }
         };
 
+        // Lock the learned client endpoint only after a valid SOCKS5 UDP header
+        // decodes cleanly so a stray/malformed datagram from another port on
+        // `control_peer_ip` cannot permanently lock out the real client port.
+        self.client_endpoint.learn(peer);
+
         // Size screen against any live session (pool-only lookup, no dial).
         // With no live carrier the screen is skipped rather than the datagram
         // dropped: the worker re-dials on demand and re-checks the size
         // precisely against the session it actually opens, which is also what
         // recovers an association whose carrier died.
         if let Some(session) = sessions.first_live_session().await {
+            self.update_max_targets(session.max_udp_flows);
             let max_payload_len = session.max_udp_payload_len_for(FIRST_CLIENT_FLOW_ID);
             if udp_payload_exceeds_frame_limit(datagram.payload.len(), max_payload_len) {
                 warn_oversized_udp_datagram(
@@ -314,18 +402,18 @@ impl UdpAssociation {
     /// Hands the datagram to its target's worker, spawning the worker (and
     /// its bounded queue) on first sight of the target.
     ///
-    /// Workers exit by design (idle timeout, server `UDP_CLOSE`, inbound
-    /// termination) and drop their queue receiver; a closed sender here means
-    /// the worker for this target has ended, so it is evicted and replaced
-    /// before delivering. Without this the dead sender would stay in the map
-    /// forever and every later datagram to the target would be silently
-    /// dropped for the association's lifetime.
+    /// Workers exit by design (idle timeout, open rejection, server `UDP_CLOSE`,
+    /// inbound termination) and drop their queue receiver; a closed sender here
+    /// means the worker for this target has ended, so it is evicted and replaced
+    /// before delivering. Total distinct concurrent targets are bounded by
+    /// `self.max_targets`.
     pub(crate) fn enqueue_datagram(
         &mut self,
         target: &Target,
         payload: Bytes,
         sessions: &Arc<ClientSessionManager>,
     ) {
+        self.reap_finished_workers();
         if let Some(sender) = self.senders.get(target) {
             if sender.is_closed() {
                 debug!(
@@ -335,6 +423,18 @@ impl UdpAssociation {
                 self.senders.remove(target);
             } else {
                 try_enqueue_datagram(sender, target, payload, &self.metrics);
+                return;
+            }
+        }
+        if self.senders.len() >= self.max_targets {
+            self.senders.retain(|_, sender| !sender.is_closed());
+            if self.senders.len() >= self.max_targets {
+                self.metrics.record_udp_association_queue_full();
+                warn!(
+                    event = "socks5.udp_associate.target_limit",
+                    target = %target.log_safe(),
+                    max_targets = self.max_targets
+                );
                 return;
             }
         }
@@ -366,6 +466,7 @@ impl UdpAssociation {
         Some(tx)
     }
 
+    #[cfg(test)]
     pub(crate) fn accept_client_endpoint(&mut self, peer: SocketAddr) -> bool {
         self.client_endpoint.accepts(peer)
     }
@@ -373,17 +474,157 @@ impl UdpAssociation {
     /// Stops every worker, letting each close its own flow, and drops the
     /// queue feeds. Bounded: stragglers are aborted rather than awaited
     /// forever, and the listener's drain budget still applies above this.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn close(&mut self) {
-        let _ = self.closed_tx.send(true);
+        self.close_until(None).await;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn close_until(&mut self, shutdown_deadline: Option<time::Instant>) {
+        let now = time::Instant::now();
+        let base_join_deadline = now.checked_add(UDP_WORKER_JOIN_TIMEOUT);
+        let (join_deadline, close_write_deadline) =
+            compute_worker_close_deadlines(now, base_join_deadline, shutdown_deadline);
+        let _ = self
+            .closed_tx
+            .send(ShutdownSignal::ShuttingDown(close_write_deadline));
         self.senders.clear();
-        let drained = time::timeout(UDP_WORKER_JOIN_TIMEOUT, async {
+        let timed_out = if let Some(deadline) = join_deadline {
+            let join_timeout = deadline.saturating_duration_since(time::Instant::now());
+            if join_timeout.is_zero() {
+                !self.workers.is_empty()
+            } else {
+                time::timeout(join_timeout, async {
+                    while self.workers.join_next().await.is_some() {}
+                })
+                .await
+                .is_err()
+            }
+        } else {
             while self.workers.join_next().await.is_some() {}
-        })
-        .await;
-        if drained.is_err() {
+            false
+        };
+        if timed_out {
             self.workers.abort_all();
             while self.workers.join_next().await.is_some() {}
         }
+    }
+
+    /// Stops every worker while merging any already-broadcast or late-arriving
+    /// listener `shutdown_rx` deadline into both the join budget and workers'
+    /// `UDP_CLOSE` sub-budget (so a simultaneous control-TCP EOF or a late
+    /// `SIGTERM` during control-EOF teardown never falls back to 10s).
+    pub(crate) async fn close_until_watching_shutdown(
+        &mut self,
+        mut shutdown_deadline: Option<time::Instant>,
+        shutdown_rx: &mut watch::Receiver<ShutdownSignal>,
+    ) {
+        if let ShutdownSignal::ShuttingDown(Some(deadline)) = *shutdown_rx.borrow_and_update() {
+            shutdown_deadline =
+                Some(shutdown_deadline.map_or(deadline, |current| current.min(deadline)));
+        }
+        let now = time::Instant::now();
+        let base_join_deadline = now.checked_add(UDP_WORKER_JOIN_TIMEOUT);
+        let (mut join_deadline, mut close_write_deadline) =
+            compute_worker_close_deadlines(now, base_join_deadline, shutdown_deadline);
+        let _ = self
+            .closed_tx
+            .send(ShutdownSignal::ShuttingDown(close_write_deadline));
+        self.senders.clear();
+        let mut watch_open = true;
+        let mut timed_out = false;
+        while !self.workers.is_empty() {
+            if matches!(
+                join_deadline,
+                Some(deadline) if deadline.saturating_duration_since(time::Instant::now()).is_zero()
+            ) {
+                timed_out = true;
+                break;
+            }
+            tokio::select! {
+                joined = self.workers.join_next() => {
+                    if joined.is_none() {
+                        break;
+                    }
+                }
+                () = sleep_until_optional_deadline(join_deadline) => {
+                    timed_out = true;
+                    break;
+                }
+                changed = shutdown_rx.changed(), if watch_open => {
+                    if changed.is_err() {
+                        watch_open = false;
+                        continue;
+                    }
+                    if let ShutdownSignal::ShuttingDown(Some(deadline)) =
+                        *shutdown_rx.borrow_and_update()
+                    {
+                        shutdown_deadline = Some(
+                            shutdown_deadline.map_or(deadline, |current| current.min(deadline)),
+                        );
+                        let (next_join, next_close_write) = compute_worker_close_deadlines(
+                            time::Instant::now(),
+                            base_join_deadline,
+                            shutdown_deadline,
+                        );
+                        join_deadline = match (join_deadline, next_join) {
+                            (Some(current), Some(next)) => Some(current.min(next)),
+                            (current, next) => current.or(next),
+                        };
+                        let tightened_close_write = match (close_write_deadline, next_close_write) {
+                            (Some(current), Some(next)) => Some(current.min(next)),
+                            (current, next) => current.or(next),
+                        };
+                        if tightened_close_write != close_write_deadline {
+                            close_write_deadline = tightened_close_write;
+                            let _ = self
+                                .closed_tx
+                                .send(ShutdownSignal::ShuttingDown(close_write_deadline));
+                        }
+                    }
+                }
+            }
+        }
+        if timed_out {
+            self.workers.abort_all();
+            while self.workers.join_next().await.is_some() {}
+        }
+    }
+}
+
+fn compute_worker_close_deadlines(
+    now: time::Instant,
+    base_join_deadline: Option<time::Instant>,
+    shutdown_deadline: Option<time::Instant>,
+) -> (Option<time::Instant>, Option<time::Instant>) {
+    let join_deadline = match (base_join_deadline, shutdown_deadline) {
+        (Some(base), Some(shutdown)) => Some(base.min(shutdown)),
+        (Some(base), None) => Some(base),
+        (None, Some(shutdown)) => Some(shutdown),
+        (None, None) => None,
+    };
+    // Bound worker `UDP_CLOSE` writes to a strict sub-budget inside
+    // `join_deadline` so workers yield cleanly before `abort_all()`, leaving
+    // headroom for `remove_flow()` and `inbound.join_next()` without
+    // poisoning a busy healthy shared carrier via `WriteInFlightGuard`.
+    let close_write_deadline = join_deadline.and_then(|deadline| {
+        let remaining = deadline.saturating_duration_since(now);
+        now.checked_add(udp_close_write_budget(remaining))
+            .map(|sub| sub.min(deadline))
+    });
+    (join_deadline, close_write_deadline)
+}
+
+/// Reserves tail time inside the UDP worker join budget so best-effort
+/// `UDP_CLOSE` writes time out before `close_until` reaches `abort_all()`,
+/// allowing workers to finish `remove_flow()` and `inbound.join_next()`
+/// cleanly without poisoning a healthy shared carrier.
+pub(crate) fn udp_close_write_budget(join_timeout: Duration) -> Duration {
+    const TAIL_RESERVE: Duration = Duration::from_millis(100);
+    if join_timeout > TAIL_RESERVE.saturating_mul(2) {
+        join_timeout.saturating_sub(TAIL_RESERVE)
+    } else {
+        join_timeout / 2
     }
 }
 
@@ -424,15 +665,14 @@ async fn udp_target_worker(
     socket: Arc<UdpSocket>,
     client_endpoint: SocketAddr,
     idle_timeout: Option<Duration>,
-    mut cancel: watch::Receiver<bool>,
-) {
+    mut cancel: watch::Receiver<ShutdownSignal>,
+) -> Target {
     let mut current: Option<UdpAssociationFlow> = None;
     let mut inbound = JoinSet::new();
     let mut idle_interval = udp_idle_interval(idle_timeout);
     loop {
         tokio::select! {
-            changed = cancel.changed() => {
-                let _ = changed;
+            _ = wait_for_shutdown_signal(&mut cancel) => {
                 break;
             }
             payload = queue.recv() => {
@@ -451,7 +691,15 @@ async fn udp_target_worker(
                 };
                 match send_datagram_with_attempts(&mut worker, payload).await {
                     UdpWorkerSend::Cancelled => break,
-                    UdpWorkerSend::Sent | UdpWorkerSend::Dropped => {}
+                    UdpWorkerSend::Sent => {}
+                    UdpWorkerSend::Dropped => {
+                        // Do not leave a flow-less worker parked until idle
+                        // timeout (or forever when idle_timeout is None) after
+                        // open rejection or capacity exhaustion.
+                        if current.is_none() {
+                            break;
+                        }
+                    }
                 }
             }
             () = tick_udp_idle_interval(&mut idle_interval), if idle_interval.is_some() => {
@@ -489,7 +737,15 @@ async fn udp_target_worker(
                                 && flow.session.correlation_id == ended.session_correlation
                         });
                         if matches_current {
-                            close_worker_flow(&mut current).await;
+                            close_worker_flow(&mut current, &mut cancel).await;
+                            // Exit promptly when no more datagrams are queued for
+                            // this target (or shutdown arrived during close) so
+                            // the worker and its `senders` entry are freed
+                            // immediately (critical when `idle_timeout` is
+                            // disabled or `max_targets` is tight).
+                            if queue.is_empty() || cancel.borrow().is_shutting_down() {
+                                break;
+                            }
                         } else {
                             debug!(
                                 event = "client.udp_flow.inbound.stale_relay_reaped",
@@ -511,9 +767,10 @@ async fn udp_target_worker(
             }
         }
     }
-    close_worker_flow(&mut current).await;
+    close_worker_flow(&mut current, &mut cancel).await;
     inbound.abort_all();
     while inbound.join_next().await.is_some() {}
+    target
 }
 
 /// Everything a target worker needs besides the datagram at hand; bundling
@@ -525,7 +782,7 @@ struct UdpTargetWorker<'a> {
     sessions: &'a Arc<ClientSessionManager>,
     socket: &'a Arc<UdpSocket>,
     client_endpoint: SocketAddr,
-    cancel: &'a mut watch::Receiver<bool>,
+    cancel: &'a mut watch::Receiver<ShutdownSignal>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -535,11 +792,11 @@ async fn send_datagram_with_attempts(
 ) -> UdpWorkerSend {
     let mut last_error = None;
     for attempt in 0..UDP_SEND_ATTEMPTS {
-        if *worker.cancel.borrow() {
+        if worker.cancel.borrow().is_shutting_down() {
             return UdpWorkerSend::Cancelled;
         }
         let Some(flow) = ensure_worker_flow(worker, &payload).await else {
-            if *worker.cancel.borrow() {
+            if worker.cancel.borrow().is_shutting_down() {
                 return UdpWorkerSend::Cancelled;
             }
             // Rejected, no capacity, or oversized: drop this datagram rather
@@ -547,12 +804,27 @@ async fn send_datagram_with_attempts(
             // not take out an application's entire UDP relay).
             return UdpWorkerSend::Dropped;
         };
-        match flow.session.send_udp_data(flow.id, payload.clone()).await {
+        match flow
+            .session
+            .send_udp_data(flow.id, payload.clone(), worker.cancel)
+            .await
+        {
             Ok(()) => {
                 flow.record_activity();
                 return UdpWorkerSend::Sent;
             }
             Err(err) => {
+                if is_cancelled_carrier_write_error(&err) {
+                    return UdpWorkerSend::Cancelled;
+                }
+                if let Some(oversized) = err.downcast_ref::<UdpDatagramTooLargeError>() {
+                    warn_oversized_udp_datagram(
+                        worker.target,
+                        oversized.payload_len,
+                        oversized.max_payload_len,
+                    );
+                    return UdpWorkerSend::Dropped;
+                }
                 warn!(
                     event = "client.udp_flow.send.error",
                     flow_id = flow.id,
@@ -560,10 +832,21 @@ async fn send_datagram_with_attempts(
                     attempt,
                     error = %err
                 );
+                // Best-effort notify the server when the carrier is still alive
+                // so it does not keep the UDP flow slot until idle timeout.
+                if !flow.session.is_closed() {
+                    let _ = flow
+                        .session
+                        .send_udp_close_watching_cancel(flow.id, UDP_CLOSE_ERROR, worker.cancel)
+                        .await;
+                }
                 // The flow is dead; the inbound relay task notices its route
                 // disappearing and ends by itself.
                 flow.session.remove_flow(flow.id).await;
                 *worker.current = None;
+                if worker.cancel.borrow().is_shutting_down() {
+                    return UdpWorkerSend::Cancelled;
+                }
                 last_error = Some(err);
             }
         }
@@ -606,6 +889,11 @@ async fn ensure_worker_flow(
             flow.session.remove_flow(flow.id).await;
             *worker.current = None;
         } else {
+            let max_payload_len = flow.session.max_udp_payload_len_for(flow.id);
+            if udp_payload_exceeds_frame_limit(payload.len(), max_payload_len) {
+                warn_oversized_udp_datagram(target, payload.len(), max_payload_len);
+                return None;
+            }
             flow.record_activity();
             return Some(flow.clone());
         }
@@ -642,7 +930,10 @@ async fn ensure_worker_flow(
     let max_payload_len = flow.session.max_udp_payload_len_for(flow.id);
     if udp_payload_exceeds_frame_limit(payload.len(), max_payload_len) {
         warn_oversized_udp_datagram(target, payload.len(), max_payload_len);
-        let _ = flow.session.send_udp_close(flow.id, UDP_CLOSE_ERROR).await;
+        let _ = flow
+            .session
+            .send_udp_close_watching_cancel(flow.id, UDP_CLOSE_ERROR, worker.cancel)
+            .await;
         flow.session.remove_flow(flow.id).await;
         return None;
     }
@@ -663,6 +954,30 @@ async fn ensure_worker_flow(
     let relay_cancel = worker.cancel.clone();
     let relay_client_endpoint = worker.client_endpoint;
     let relay_target = target.clone();
+    // Reap any already-finished stale inbound relays before spawning a
+    // replacement so repeated carrier failures cannot accumulate completed
+    // tasks inside `worker.inbound`. `*worker.current` is always `None` here,
+    // so every finished task belongs to a superseded flow and must never close
+    // the freshly opened `flow`.
+    while let Some(joined) = worker.inbound.try_join_next() {
+        match joined {
+            Ok(ended) => {
+                debug!(
+                    event = "client.udp_flow.inbound.stale_relay_reaped",
+                    flow_id = ended.flow_id,
+                    session_correlation = ended.session_correlation,
+                    target = %target.log_safe()
+                );
+            }
+            Err(err) => {
+                warn!(
+                    event = "client.udp_flow.inbound.join_error",
+                    target = %target.log_safe(),
+                    error = %err
+                );
+            }
+        }
+    }
     worker.inbound.spawn(async move {
         relay_udp_flow_to_client(
             flow,
@@ -693,11 +1008,17 @@ struct EndedUdpRelay {
 
 /// Closes the worker's flow (if any) and leaves the inbound relay to end on
 /// its own: removing the route drops its frame channel.
-async fn close_worker_flow(current: &mut Option<UdpAssociationFlow>) {
+async fn close_worker_flow(
+    current: &mut Option<UdpAssociationFlow>,
+    cancel: &mut watch::Receiver<ShutdownSignal>,
+) {
     let Some(flow) = current.take() else {
         return;
     };
-    let _ = flow.session.send_udp_close(flow.id, UDP_CLOSE_NORMAL).await;
+    let _ = flow
+        .session
+        .send_udp_close_watching_cancel(flow.id, UDP_CLOSE_NORMAL, cancel)
+        .await;
     flow.session.remove_flow(flow.id).await;
 }
 
@@ -715,17 +1036,30 @@ impl UdpClientEndpoint {
         }
     }
 
-    pub(crate) fn accepts(&mut self, peer: SocketAddr) -> bool {
+    /// Read-only source check: returns whether `peer` matches the association's
+    /// declared client filter and (once learned) the locked client endpoint,
+    /// without mutating `self.learned`.
+    pub(crate) fn permits(&self, peer: SocketAddr) -> bool {
         if !self.matches_requested(peer) {
             return false;
         }
+        self.learned.is_none_or(|learned| learned == peer)
+    }
 
-        if let Some(learned) = self.learned {
-            learned == peer
-        } else {
-            self.learned = Some(peer);
-            true
+    /// Locks `self.learned` to `peer` if not already set. Call only after
+    /// `permits(peer)` passed and the SOCKS5 UDP datagram header decoded cleanly.
+    pub(crate) fn learn(&mut self, peer: SocketAddr) {
+        debug_assert!(self.permits(peer));
+        self.learned.get_or_insert(peer);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accepts(&mut self, peer: SocketAddr) -> bool {
+        if !self.permits(peer) {
+            return false;
         }
+        self.learned.get_or_insert(peer);
+        true
     }
 
     pub(crate) fn learned(&self) -> Option<SocketAddr> {
@@ -826,18 +1160,19 @@ fn record_udp_activity(activity: &StdMutex<time::Instant>) {
 
 /// Relays one flow's server-to-client datagrams back to the SOCKS client.
 ///
-/// Pure relay: the owning worker is the sole closer of the flow, so this task
-/// has no teardown side effects of its own.
+/// Removes the flow route from `session.flows` before dropping `flow` (and its
+/// `FlowSlot` semaphore permits) so no concurrent admission can acquire a freed
+/// permit while the flow table still holds this flow's route.
 pub(crate) async fn relay_udp_flow_to_client(
-    flow: ClientFlow,
+    mut flow: ClientFlow,
     target: Target,
     socket: Arc<UdpSocket>,
     client_endpoint: SocketAddr,
-    mut cancel: watch::Receiver<bool>,
+    mut cancel: watch::Receiver<ShutdownSignal>,
     activity: Arc<StdMutex<time::Instant>>,
 ) {
     let _ = relay_udp_flow_to_client_inner(
-        flow,
+        &mut flow,
         target,
         socket,
         client_endpoint,
@@ -845,20 +1180,20 @@ pub(crate) async fn relay_udp_flow_to_client(
         &activity,
     )
     .await;
+    flow.session.remove_flow(flow.id).await;
 }
 
 pub(crate) async fn relay_udp_flow_to_client_inner(
-    mut flow: ClientFlow,
+    flow: &mut ClientFlow,
     target: Target,
     socket: Arc<UdpSocket>,
     client_endpoint: SocketAddr,
-    cancel: &mut watch::Receiver<bool>,
+    cancel: &mut watch::Receiver<ShutdownSignal>,
     activity: &StdMutex<time::Instant>,
 ) -> Result<(), AnyError> {
     loop {
         tokio::select! {
-            changed = cancel.changed() => {
-                let _ = changed;
+            _ = wait_for_shutdown_signal(cancel) => {
                 return Ok(());
             }
             frame = flow.frames.recv() => {
@@ -895,10 +1230,7 @@ pub(crate) async fn relay_udp_flow_to_client_inner(
 }
 
 pub(crate) fn udp_association_bind_addr(tcp_local_addr: SocketAddr) -> SocketAddr {
-    match tcp_local_addr.ip() {
-        IpAddr::V4(ip) => SocketAddr::new(IpAddr::V4(ip), 0),
-        IpAddr::V6(ip) => SocketAddr::new(IpAddr::V6(ip), 0),
-    }
+    SocketAddr::new(canonical_ip(tcp_local_addr.ip()), 0)
 }
 
 pub(crate) fn udp_idle_interval(idle_timeout: Option<Duration>) -> Option<time::Interval> {

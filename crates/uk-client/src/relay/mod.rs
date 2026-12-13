@@ -14,3 +14,7 @@ pub(crate) use listener::{
     run_socks5_listener_on_until_shutdown, run_socks5_listener_on_until_shutdown_with_reload,
     run_socks5_listener_until_shutdown, run_socks5_listener_until_shutdown_with_reload,
 };
+#[cfg(unix)]
+pub(crate) use listener::{
+    run_socks5_unix_listener_until_shutdown, run_socks5_unix_listener_until_shutdown_with_reload,
+};

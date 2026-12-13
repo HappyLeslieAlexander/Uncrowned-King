@@ -1,8 +1,27 @@
-{{- if and .Values.client.enabled .Values.client.service.enabled }}
+{{- include "uncrowned-king.validate_chart_toggles" . }}
+{{- $clientEnabled := and (kindIs "map" .Values.client) .Values.client.enabled }}
+{{- $renderClientSvc := and $clientEnabled (kindIs "map" .Values.client.service) .Values.client.service.enabled }}
+{{- $clientMetricsEnabled := false }}
+{{- if and $clientEnabled (hasKey .Values.client "metricsService") (kindIs "map" .Values.client.metricsService) (hasKey .Values.client.metricsService "enabled") (not (kindIs "invalid" .Values.client.metricsService.enabled)) }}
+{{- $clientMetricsEnabled = .Values.client.metricsService.enabled }}
+{{- end }}
+{{- $clientObsEnabled := false }}
+{{- if $clientEnabled }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.client.config.observability_listen "where" "client.config.observability_listen") }}
+{{- $clientObsEnabled = not (empty (trim (toString (.Values.client.config.observability_listen | default "")))) }}
+{{- end }}
+{{- $renderClientMetricsSvc := and $clientEnabled $clientObsEnabled (or $clientMetricsEnabled (and (kindIs "map" .Values.serviceMonitor) (kindIs "map" .Values.serviceMonitor.client) .Values.serviceMonitor.client.enabled)) }}
+{{- if $renderClientSvc }}
+{{- $clientSvcType := "ClusterIP" }}
+{{- if and (kindIs "map" .Values.client.service) (hasKey .Values.client.service "type") (not (kindIs "invalid" .Values.client.service.type)) }}
+{{- $clientSvcType = .Values.client.service.type }}
+{{- end }}
+{{- include "uncrowned-king.validate_enum" (dict "value" $clientSvcType "allowed" (list "ClusterIP" "NodePort" "LoadBalancer") "where" "client.service.type") }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.client.socks5.port "where" "client.socks5.port") }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "uncrowned-king.client.fullname" . }}
+  name: {{ include "uncrowned-king.client.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
     app.kubernetes.io/component: client
@@ -11,16 +30,40 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.client.service.type | default "ClusterIP" }}
+  type: {{ $clientSvcType | quote }}
   selector:
     {{- include "uncrowned-king.client.selectorLabels" . | nindent 4 }}
   ports:
     - name: socks5
-      port: {{ .Values.client.socks5.port }}
+      port: {{ int64 .Values.client.socks5.port }}
       targetPort: socks5
       protocol: TCP
+{{- end }}
+{{- if $renderClientMetricsSvc }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.client.metrics.port "where" "client.metrics.port") }}
+{{- if $renderClientSvc }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-metrics" (include "uncrowned-king.client.fullname" .) | quote }}
+  labels:
+    {{- include "uncrowned-king.labels" . | nindent 4 }}
+    app.kubernetes.io/component: client
+  {{- if and (kindIs "map" .Values.client) (hasKey .Values.client "metricsService") (kindIs "map" .Values.client.metricsService) }}
+  {{- with .Values.client.metricsService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "uncrowned-king.client.selectorLabels" . | nindent 4 }}
+  ports:
     - name: metrics
-      port: {{ .Values.client.metrics.port }}
+      port: {{ int64 .Values.client.metrics.port }}
       targetPort: metrics
       protocol: TCP
 {{- end }}

@@ -14,11 +14,18 @@
 #     cargo +nightly fuzz run error_payload_decode
 #     cargo +nightly fuzz run frame_reader
 #     cargo +nightly fuzz run auth_verify
+#     cargo +nightly fuzz run stealth_client_hello
+#     cargo +nightly fuzz run redact
+#     cargo +nightly fuzz run observability
+#     cargo +nightly fuzz run shaping
+#     cargo +nightly fuzz run udp_datagram
+#     cargo +nightly fuzz run policy_toml
 
 [package]
 name = "uk-proto-fuzz"
 version = "0.0.0"
 edition = "2021"
+license = "GPL-3.0-only"
 publish = false
 
 [package.metadata]
@@ -27,9 +34,16 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 bytes = "1"
-tokio = { version = "1", features = ["rt"] }
+rustls-pki-types = "1.11"
+tokio = { version = "1.53.3", features = ["rt", "time"] }
 uk-proto = { path = ".." }
 uk-auth = { path = "../../uk-auth" }
+uk-policy = { path = "../../uk-policy" }
+uk-stealth = { path = "../../uk-stealth" }
+uk-client = { path = "../../uk-client" }
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [workspace]
 
@@ -102,6 +116,48 @@ bench = false
 [[bin]]
 name = "auth_verify"
 path = "fuzz_targets/auth_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stealth_client_hello"
+path = "fuzz_targets/stealth_client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redact"
+path = "fuzz_targets/redact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "observability"
+path = "fuzz_targets/observability.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shaping"
+path = "fuzz_targets/shaping.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_datagram"
+path = "fuzz_targets/udp_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_toml"
+path = "fuzz_targets/policy_toml.rs"
 test = false
 doc = false
 bench = false

@@ -1,24 +1,28 @@
 use std::{sync::Arc, time::Duration};
 
 use bytes::{Bytes, BytesMut};
+use rand::RngCore;
 use tokio::{net::TcpStream, sync::mpsc};
 use tracing::{debug, info, warn};
 use uk_auth::unix_now;
 use uk_proto::{
-    ErrorCode, ErrorPayload, Frame, FrameType, TCP_CLOSE_ERROR, TCP_CLOSE_NORMAL,
-    TCP_OPEN_FLAGS_NONE, Target, TcpClose, TcpOpen, UDP_CLOSE_ERROR, is_client_initiated_flow_id,
+    ErrorCode, ErrorPayload, FLOW_SHAPING_MAX_PAD_BYTES, FLOW_SHAPING_MIN_PAD_BYTES, Frame,
+    FrameType, TCP_CLOSE_ERROR, TCP_CLOSE_NORMAL, TCP_OPEN_FLAGS_NONE, Target, TcpClose, TcpOpen,
+    UDP_CLOSE_ERROR, is_client_initiated_flow_id, random_padding_frame,
 };
 
 use super::context::{
     AnyError, CarrierWriter, EnqueueError, FlowEventSender, FlowPermit, FlowSlot, FlowTable,
     FlowToken, HalfCloseSide, OpenFailure, OpenFlowCancel, OpenSlotRejection, RelaySessionContext,
-    SessionShutdown, TargetFlow, TargetFlowControl, TargetFlowIdentity, TcpDataDisposition,
+    SessionShutdown, TargetFlow, TargetFlowControl, TargetFlowIdentity, TargetReadEofCloseClaim,
+    TcpDataDisposition, claim_protocol_mismatch_slot, max_in_flight_open_tasks,
     open_target_flow_mut, remove_flow_slot,
 };
 use super::session::{
-    reject_invalid_client_relay_flow_id, send_error, send_policy_denied, send_resource_limit,
-    target_write_queue_capacity, validate_client_relay_flow_id, write_flow_frame_locked,
-    write_frame_locked,
+    OpenCollisionResolution, close_collided_flow_slot, reject_invalid_client_relay_flow_id,
+    send_error, send_policy_denied, send_resource_limit, target_write_queue_capacity,
+    validate_client_relay_flow_id, write_flow_frame_locked, write_flow_frames_locked,
+    write_flow_terminal_frames_locked, write_frame_locked,
 };
 use super::tasks::{
     SessionTasks, TargetOpenTask, TargetReaderTask, TargetWriterTask, spawn_half_close_timer,
@@ -50,9 +54,13 @@ pub(crate) fn handle_target_read_closed(
             return;
         }
         if target.control.is_aborted() {
-            target.abort();
-            remove_flow_slot(target_writers, flow_id);
-            info!(event = "tcp.closed", flow_id);
+            target.mark_target_to_client_closed();
+            target.cancel_half_close_timer();
+            if !target.control.is_sending_terminal_error() {
+                target.abort();
+                remove_flow_slot(target_writers, flow_id);
+                info!(event = "tcp.closed", flow_id);
+            }
             return;
         }
         target.mark_target_to_client_closed();
@@ -71,7 +79,7 @@ pub(crate) fn handle_target_read_closed(
                 target.set_half_close_timer(timer);
             }
         }
-        if target.is_removable() {
+        if target.is_removable() && !target.control.is_sending_terminal_error() {
             target.cancel_half_close_timer();
             remove_flow_slot(target_writers, flow_id);
             info!(event = "tcp.closed", flow_id);
@@ -88,6 +96,10 @@ pub(crate) async fn handle_half_close_drain_expired(
 ) -> Result<(), AnyError> {
     match expire_half_close_drain(flow_id, token, closed_side, target_writers) {
         HalfCloseDrainDecision::Ignored => {}
+        HalfCloseDrainDecision::RemoveSilent => {
+            remove_flow_slot(target_writers, flow_id);
+            info!(event = "tcp.closed", flow_id);
+        }
         HalfCloseDrainDecision::ClosePeer { remove } => {
             if remove {
                 remove_flow_slot(target_writers, flow_id);
@@ -99,15 +111,16 @@ pub(crate) async fn handle_half_close_drain_expired(
             // The target half-closed and the client never finished its
             // upload, so pending client-to-target bytes are gone. Tell the
             // client the flow ended with an error instead of letting it
-            // discover the silence; a failed tell must not keep the dead
-            // flow pinned in the table.
-            if let Err(err) = send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await
-            {
-                warn!(event = "tcp.half_close_timeout.close_send_failed", flow_id, error = %err);
-            }
+            // discover the silence; remove the slot first so any background
+            // task cannot race to emit a duplicate close and a failed tell
+            // never leaves the dead flow pinned in the table.
             if remove {
                 remove_flow_slot(target_writers, flow_id);
                 info!(event = "tcp.half_close_timeout", flow_id, side = ?closed_side);
+            }
+            if let Err(err) = send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await
+            {
+                warn!(event = "tcp.half_close_timeout.close_send_failed", flow_id, error = %err);
             }
         }
     }
@@ -127,30 +140,68 @@ pub(crate) fn expire_half_close_drain(
         return HalfCloseDrainDecision::Ignored;
     }
 
-    match closed_side {
+    let matched_abort = match closed_side {
         HalfCloseSide::TargetToClient
             if !target.target_to_client_open && target.client_to_target_open =>
         {
-            target.abort();
-            HalfCloseDrainDecision::Abort {
-                remove: target.is_removable(),
-            }
+            true
         }
         HalfCloseSide::ClientToTarget
             if !target.client_to_target_open && target.target_to_client_open =>
         {
-            target.abort();
+            false
+        }
+        _ => return HalfCloseDrainDecision::Ignored,
+    };
+
+    if !matched_abort {
+        match target.control.try_claim_target_read_eof_close_for_timeout() {
+            TargetReadEofCloseClaim::Claimed => {}
+            TargetReadEofCloseClaim::InFlight => {
+                // `TargetReader` already claimed EOF close and is writing the
+                // sole `TCP_CLOSE(NORMAL)`; keep the slot pinned until
+                // `FlowEvent::ReadClosed` retires it.
+                return HalfCloseDrainDecision::Ignored;
+            }
+            TargetReadEofCloseClaim::AlreadySent => {
+                // `TargetReader` already emitted `TCP_CLOSE(NORMAL)` and its
+                // `ReadClosed` event is queued; atomically claim `ACTIVE ->
+                // ABORTED` before retiring silently so a concurrent
+                // `TargetWriter` cannot win `try_abort_for_error()` while we
+                // remove the slot (and if `SENDING_ERROR` is already in
+                // flight, keep the slot pinned until it finishes).
+                if !target.control.try_abort() && target.control.is_sending_terminal_error() {
+                    return HalfCloseDrainDecision::Ignored;
+                }
+                target.abort();
+                return HalfCloseDrainDecision::RemoveSilent;
+            }
+        }
+    }
+
+    if target.control.try_abort() {
+        target.abort();
+        if matched_abort {
+            HalfCloseDrainDecision::Abort {
+                remove: target.is_removable(),
+            }
+        } else {
             HalfCloseDrainDecision::ClosePeer {
                 remove: target.is_removable(),
             }
         }
-        _ => HalfCloseDrainDecision::Ignored,
+    } else if target.control.is_sending_terminal_error() {
+        HalfCloseDrainDecision::Ignored
+    } else {
+        target.abort();
+        HalfCloseDrainDecision::RemoveSilent
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HalfCloseDrainDecision {
     Ignored,
+    RemoveSilent,
     ClosePeer { remove: bool },
     Abort { remove: bool },
 }
@@ -166,9 +217,12 @@ pub(crate) fn handle_target_write_closed(
         }
         target.mark_target_write_closed();
         if target.control.is_aborted() {
-            target.abort();
+            target.cancel_half_close_timer();
+            if !target.control.is_sending_terminal_error() {
+                target.abort();
+            }
         }
-        if target.is_removable() {
+        if target.is_removable() && !target.control.is_sending_terminal_error() {
             target.cancel_half_close_timer();
             remove_flow_slot(target_writers, flow_id);
             info!(event = "tcp.closed", flow_id);
@@ -204,14 +258,15 @@ pub(crate) async fn handle_tcp_data_frame(
             send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
         }
         TcpDataDisposition::OtherProtocolFlow => {
-            send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
-            send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
-            remove_flow_slot(target_writers, flow_id);
+            if claim_protocol_mismatch_slot(target_writers, flow_id) {
+                send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
+                send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
+            }
         }
         TcpDataDisposition::OpeningFlow => {
+            remove_flow_slot(target_writers, flow_id);
             send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
             send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await?;
-            remove_flow_slot(target_writers, flow_id);
         }
         TcpDataDisposition::EmptyPayload => {}
         TcpDataDisposition::ForwardPayload => {
@@ -227,26 +282,44 @@ pub(crate) async fn forward_tcp_data_frame(
     context: &RelaySessionContext<'_>,
     target_writers: &mut FlowTable,
 ) -> Result<(), AnyError> {
-    let mut should_remove = false;
-    let mut should_send_resource_limit = false;
     let Some(target) = open_target_flow_mut(target_writers, flow_id) else {
         send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
         return Ok(());
     };
-    match target.enqueue_data(
+    let enqueue_result = target.enqueue_data(
         payload,
         context.limits.max_buffered_bytes_per_flow,
         context.limits.max_buffered_bytes_per_session,
-    ) {
-        Ok(()) => {}
-        Err(EnqueueError::Closed) => {
-            target.mark_client_to_target_closed();
-            should_remove = target.is_removable();
-        }
-        Err(EnqueueError::ResourceLimit) => {
-            target.abort();
-            should_remove = true;
-            should_send_resource_limit = true;
+    );
+    finish_tcp_data_enqueue(flow_id, enqueue_result, context, target_writers).await
+}
+
+pub(crate) async fn finish_tcp_data_enqueue(
+    flow_id: u64,
+    enqueue_result: Result<(), EnqueueError>,
+    context: &RelaySessionContext<'_>,
+    target_writers: &mut FlowTable,
+) -> Result<(), AnyError> {
+    let mut should_remove = false;
+    let mut should_send_resource_limit = false;
+    if let Some(target) = open_target_flow_mut(target_writers, flow_id) {
+        match enqueue_result {
+            Ok(()) => {}
+            Err(EnqueueError::Closed) => {
+                target.mark_client_to_target_closed();
+                should_remove =
+                    target.is_removable() && !target.control.is_sending_terminal_error();
+            }
+            Err(EnqueueError::ResourceLimit) => {
+                if target.control.try_abort() {
+                    target.abort();
+                    should_remove = true;
+                    should_send_resource_limit = true;
+                } else if !target.control.is_sending_terminal_error() {
+                    target.abort();
+                    should_remove = true;
+                }
+            }
         }
     }
     if should_remove {
@@ -283,8 +356,16 @@ pub(crate) async fn handle_tcp_close_frame(
             return Err(err.into());
         }
     };
-    let mut should_report_protocol_error = false;
-    let mut should_send_udp_close = false;
+    if matches!(
+        target_writers.get(&flow_id),
+        Some(FlowSlot::OpeningUdp(_) | FlowSlot::Udp(_))
+    ) {
+        if claim_protocol_mismatch_slot(target_writers, flow_id) {
+            send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
+            send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
+        }
+        return Ok(());
+    }
     let should_remove = match target_writers.get_mut(&flow_id) {
         Some(FlowSlot::OpeningTcp(_)) => true,
         Some(FlowSlot::Tcp(target)) => {
@@ -293,7 +374,7 @@ pub(crate) async fn handle_tcp_close_frame(
                 let token = target.token;
                 target.close_client_to_target();
                 if target.target_to_client_open {
-                    if should_start_drain_timer {
+                    if should_start_drain_timer && !target.control.is_aborted() {
                         if let Some(timeout) = context.limits.tcp_half_close_timeout {
                             let timer = spawn_half_close_timer(
                                 session_tasks,
@@ -317,19 +398,8 @@ pub(crate) async fn handle_tcp_close_frame(
                 true
             }
         }
-        Some(FlowSlot::OpeningUdp(_) | FlowSlot::Udp(_)) => {
-            should_report_protocol_error = true;
-            should_send_udp_close = true;
-            true
-        }
-        None => false,
+        Some(FlowSlot::OpeningUdp(_) | FlowSlot::Udp(_)) | None => false,
     };
-    if should_report_protocol_error {
-        send_error(context.carrier_writer, flow_id, ErrorCode::Protocol).await?;
-    }
-    if should_send_udp_close {
-        send_udp_close(context.carrier_writer, flow_id, UDP_CLOSE_ERROR).await?;
-    }
     if should_remove {
         remove_flow_slot(target_writers, flow_id);
     }
@@ -438,15 +508,22 @@ pub(crate) async fn handle_tcp_open_frame(
     session_tasks: &mut SessionTasks,
 ) -> Result<(), AnyError> {
     context.metrics.record_flow_open_request(RelayProtocol::Tcp);
+    if is_client_initiated_flow_id(frame.header.id)
+        && target_writers.contains_key(&frame.header.id)
+        && close_collided_flow_slot(context, frame.header.id, target_writers).await?
+            == OpenCollisionResolution::CollisionHandled
+    {
+        context
+            .metrics
+            .record_flow_open_failure(RelayProtocol::Tcp, FlowOpenFailure::Protocol);
+        return Ok(());
+    }
     match check_open_slot(frame.header.id, target_writers, context.limits.max_streams) {
         Ok(()) => {}
         Err(OpenSlotRejection::DuplicateFlowId) => {
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Tcp, FlowOpenFailure::Protocol);
-            send_error(context.carrier_writer, frame.header.id, ErrorCode::Protocol).await?;
-            send_tcp_close(context.carrier_writer, frame.header.id, TCP_CLOSE_ERROR).await?;
-            remove_flow_slot(target_writers, frame.header.id);
             return Ok(());
         }
         Err(OpenSlotRejection::ResourceLimit) => {
@@ -472,6 +549,16 @@ pub(crate) async fn handle_tcp_open_frame(
             flow_id,
             security_generation = policy.generation
         );
+        let max_open =
+            max_in_flight_open_tasks(context.limits.max_streams, context.global_flows.limit());
+        if session_tasks.tracked_open_tasks() >= max_open {
+            context
+                .metrics
+                .record_flow_open_failure(RelayProtocol::Tcp, FlowOpenFailure::ResourceLimit);
+            send_resource_limit(context.carrier_writer, flow_id).await?;
+            send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await?;
+            return Ok(());
+        }
         let Some(flow_permit) = context.global_flows.try_acquire() else {
             context
                 .metrics
@@ -481,8 +568,7 @@ pub(crate) async fn handle_tcp_open_frame(
             return Ok(());
         };
         let cancel = OpenFlowCancel::with_permit(context.flow_tokens.next(), Some(flow_permit));
-        target_writers.insert(flow_id, FlowSlot::OpeningTcp(cancel.clone()));
-        spawn_target_open(
+        let task_handle = spawn_target_open(
             session_tasks,
             TargetOpenTask {
                 flow_id,
@@ -490,12 +576,16 @@ pub(crate) async fn handle_tcp_open_frame(
                 identity: context.identity.clone(),
                 policy_set: policy.policy_set,
                 open_dial_limiter: context.open_dial_limiter.clone(),
+                dns_limiter: context.dns_limiter.clone(),
                 target_connect_timeout: context.limits.target_connect_timeout,
+                privacy_log: context.limits.privacy_log,
                 event_tx: context.event_tx.clone(),
                 shutdown: context.shutdown.clone(),
-                cancel,
+                cancel: cancel.clone(),
             },
         );
+        cancel.attach_task_handle(task_handle);
+        target_writers.insert(flow_id, FlowSlot::OpeningTcp(cancel));
     }
     Ok(())
 }
@@ -617,7 +707,7 @@ pub(crate) async fn accept_open_target(
     );
     let token = context.flow_tokens.next();
     let identity = TargetFlowIdentity { flow_id, token };
-    send_tcp_data(context.carrier_writer, flow_id, Bytes::new(), &flow_control).await?;
+    send_open_ack(context, flow_id, &flow_control).await?;
     let target_flow = TargetFlow::new(token, target_writer_tx, flow_control.clone())
         .track_metrics(context.metrics.begin_flow(RelayProtocol::Tcp))
         .with_flow_permit(flow_permit);
@@ -631,6 +721,7 @@ pub(crate) async fn accept_open_target(
             event_tx: context.event_tx.clone(),
             shutdown: context.shutdown.clone(),
             data_frame_size: context.limits.data_frame_size,
+            supports_padding: context.limits.supports_padding,
         },
     );
     spawn_target_writer(
@@ -646,7 +737,11 @@ pub(crate) async fn accept_open_target(
             write_timeout: context.limits.carrier_write_timeout,
         },
     );
-    info!(event = "tcp.open", flow_id, target = %target.log_safe());
+    if context.limits.privacy_log {
+        info!(event = "tcp.open", flow_id);
+    } else {
+        info!(event = "tcp.open", flow_id, target = %target.log_safe());
+    }
     Ok(target_flow)
 }
 
@@ -656,12 +751,17 @@ pub(crate) async fn reject_open_failure(
     failure: OpenFailure,
     context: &RelaySessionContext<'_>,
 ) -> Result<(), AnyError> {
+    let privacy_log = context.limits.privacy_log;
     match failure {
         OpenFailure::PolicyDenied => {
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Tcp, FlowOpenFailure::PolicyDenied);
-            warn!(event = "policy.denied", flow_id, target = %target.log_safe());
+            if privacy_log {
+                warn!(event = "policy.denied", flow_id);
+            } else {
+                warn!(event = "policy.denied", flow_id, target = %target.log_safe());
+            }
             send_policy_denied(context.carrier_writer, flow_id).await?;
             send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_NORMAL).await?;
         }
@@ -669,7 +769,11 @@ pub(crate) async fn reject_open_failure(
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Tcp, FlowOpenFailure::ResourceLimit);
-            warn!(event = "tcp.open.dial_limit", flow_id, target = %target.log_safe());
+            if privacy_log {
+                warn!(event = "tcp.open.dial_limit", flow_id);
+            } else {
+                warn!(event = "tcp.open.dial_limit", flow_id, target = %target.log_safe());
+            }
             send_resource_limit(context.carrier_writer, flow_id).await?;
             send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await?;
         }
@@ -677,12 +781,16 @@ pub(crate) async fn reject_open_failure(
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Tcp, FlowOpenFailure::TargetUnavailable);
-            warn!(
-                event = "target.unavailable",
-                flow_id,
-                target = %target.log_safe(),
-                error = %err
-            );
+            if privacy_log {
+                warn!(event = "target.unavailable", flow_id, error = %err);
+            } else {
+                warn!(
+                    event = "target.unavailable",
+                    flow_id,
+                    target = %target.log_safe(),
+                    error = %err
+                );
+            }
             send_error(
                 context.carrier_writer,
                 flow_id,
@@ -695,11 +803,43 @@ pub(crate) async fn reject_open_failure(
             context
                 .metrics
                 .record_flow_open_failure(RelayProtocol::Tcp, FlowOpenFailure::TargetTimeout);
-            warn!(event = "target.timeout", flow_id, target = %target.log_safe());
+            if privacy_log {
+                warn!(event = "target.timeout", flow_id);
+            } else {
+                warn!(event = "target.timeout", flow_id, target = %target.log_safe());
+            }
             send_error(context.carrier_writer, flow_id, ErrorCode::TargetTimeout).await?;
             send_tcp_close(context.carrier_writer, flow_id, TCP_CLOSE_ERROR).await?;
         }
     }
+    Ok(())
+}
+
+pub(crate) async fn send_open_ack(
+    context: &RelaySessionContext<'_>,
+    flow_id: u64,
+    flow_control: &TargetFlowControl,
+) -> Result<(), AnyError> {
+    if context.limits.supports_padding {
+        let max_frame_size = context.limits.outbound_max_frame_size();
+        let pad_cap = FLOW_SHAPING_MAX_PAD_BYTES.min(max_frame_size);
+        let pad_min = FLOW_SHAPING_MIN_PAD_BYTES.min(pad_cap);
+        if pad_cap > 0 {
+            let ack_frame = Frame::new(FrameType::TcpData, 0, flow_id, Bytes::new())?;
+            let pad_frame = {
+                let mut rng = rand::thread_rng();
+                random_padding_frame(pad_min, pad_cap, || rng.next_u64())?
+            };
+            let _ = write_flow_frames_locked(
+                context.carrier_writer,
+                &[ack_frame, pad_frame],
+                flow_control,
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    let _ = send_tcp_data(context.carrier_writer, flow_id, Bytes::new(), flow_control).await?;
     Ok(())
 }
 
@@ -708,9 +848,36 @@ pub(crate) async fn send_tcp_data(
     flow_id: u64,
     payload: Bytes,
     flow_control: &TargetFlowControl,
-) -> Result<(), AnyError> {
+) -> Result<bool, AnyError> {
     let frame = Frame::new(FrameType::TcpData, 0, flow_id, payload)?;
     write_flow_frame_locked(writer, &frame, flow_control).await
+}
+
+pub(crate) async fn send_flow_tcp_close(
+    writer: &CarrierWriter,
+    flow_id: u64,
+    close_code: u16,
+    flow_control: &TargetFlowControl,
+) -> Result<bool, AnyError> {
+    let mut payload = BytesMut::new();
+    TcpClose::new(close_code).encode(&mut payload)?;
+    let frame = Frame::new(FrameType::TcpClose, 0, flow_id, payload.freeze())?;
+    write_flow_frame_locked(writer, &frame, flow_control).await
+}
+
+pub(crate) async fn send_flow_terminal_tcp_error(
+    writer: &CarrierWriter,
+    flow_id: u64,
+    code: ErrorCode,
+    flow_control: &TargetFlowControl,
+) -> Result<(), AnyError> {
+    let mut err_payload = BytesMut::new();
+    ErrorPayload::new(code).encode(&mut err_payload)?;
+    let err_frame = Frame::new(FrameType::Error, 0, flow_id, err_payload.freeze())?;
+    let mut close_payload = BytesMut::new();
+    TcpClose::new(TCP_CLOSE_ERROR).encode(&mut close_payload)?;
+    let close_frame = Frame::new(FrameType::TcpClose, 0, flow_id, close_payload.freeze())?;
+    write_flow_terminal_frames_locked(writer, &[err_frame, close_frame], flow_control).await
 }
 
 pub(crate) async fn send_tcp_close(

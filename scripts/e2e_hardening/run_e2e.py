@@ -7,18 +7,20 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
 import time
 import traceback
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from uk_harness import E2ETestCase, TestContext  # noqa: E402
+from uk_harness import E2ETestCase, TestContext, cleanup_active_resources  # noqa: E402
 
 TIER_MODULES: Dict[int, str] = {
     1: "test_tier1_features",
@@ -81,8 +83,37 @@ def _discover_module_tests(tier: int, mod_name: str, ctx: TestContext) -> List[E
     return cases
 
 
+def _normalize_req_tokens(req_filters: Optional[Union[str, Sequence[str]]]) -> Set[str]:
+    if not req_filters:
+        return set()
+    raw_items = [req_filters] if isinstance(req_filters, str) else list(req_filters)
+    out: Set[str] = set()
+    for raw in raw_items:
+        for tok in re.split(r"[,+]", raw):
+            cleaned = tok.strip().upper()
+            if cleaned:
+                out.add(cleaned)
+    return out
+
+
+def _matches_requirement(requirement: str, wanted: Set[str]) -> bool:
+    if not wanted:
+        return True
+    req_upper = requirement.strip().upper()
+    if not req_upper:
+        return False
+    exact_tokens = {t for t in re.split(r"[+,\s/]+", req_upper) if t}
+    base_tokens = {re.sub(r"\([^)]*\)$", "", t) for t in exact_tokens}
+    base_ids = set(re.findall(r"[A-Za-z]+\d+", req_upper))
+    available = exact_tokens | base_tokens | base_ids
+    return any(w in available for w in wanted)
+
+
 def discover_tests(
-    tiers: Sequence[int], ctx: TestContext, filter_substr: Optional[str] = None
+    tiers: Sequence[int],
+    ctx: TestContext,
+    filter_substr: Optional[str] = None,
+    req_filters: Optional[Union[str, Sequence[str]]] = None,
 ) -> Tuple[List[E2ETestCase], List[str]]:
     cases: List[E2ETestCase] = []
     missing_modules: List[str] = []
@@ -96,13 +127,16 @@ def discover_tests(
     if filter_substr:
         needle = filter_substr.lower()
         cases = [c for c in cases if needle in c.name.lower()]
+    wanted_reqs = _normalize_req_tokens(req_filters)
+    if wanted_reqs:
+        cases = [c for c in cases if _matches_requirement(c.requirement, wanted_reqs)]
     return cases, missing_modules
 
 
 def _build_binaries(repo_root: Path) -> None:
-    print("==> Building uk-server and uk-client via cargo build", flush=True)
+    print("==> Building uk-server and uk-client via cargo build --locked", flush=True)
     proc = subprocess.run(
-        ["cargo", "build", "-p", "uk-server", "-p", "uk-client"],
+        ["cargo", "build", "--locked", "-p", "uk-server", "-p", "uk-client"],
         cwd=str(repo_root),
         check=False,
     )
@@ -140,7 +174,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--build",
         action="store_true",
-        help="Run `cargo build -p uk-server -p uk-client` before executing tests.",
+        help="Run `cargo build --locked -p uk-server -p uk-client` before executing tests.",
     )
     parser.add_argument(
         "--keep-artifacts",
@@ -163,6 +197,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Only run tests whose name contains this substring.",
+    )
+    parser.add_argument(
+        "--req",
+        action="append",
+        default=None,
+        help="Filter tests by requirement ID (e.g. F1, F8, or F1,F8).",
+    )
+    parser.add_argument(
+        "--include-legacy-mask",
+        action="store_true",
+        default=False,
+        help="Include legacy [masking]/uk-mask tests targeting archived uk-mask.",
     )
     parser.add_argument(
         "--list",
@@ -211,9 +257,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         repo_root=REPO_ROOT,
         keep_artifacts=args.keep_artifacts,
         verbose=args.verbose,
+        include_legacy_mask=args.include_legacy_mask,
     )
     tiers = _selected_tiers(args.tier)
-    cases, missing_modules = discover_tests(tiers, ctx, filter_substr=args.filter)
+    cases, missing_modules = discover_tests(
+        tiers, ctx, filter_substr=args.filter, req_filters=args.req
+    )
 
     if args.list:
         for c in cases:
@@ -284,10 +333,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     if missing_modules:
-        print(
-            f"WARN: missing tier module(s): {', '.join(missing_modules)}",
-            file=sys.stderr,
+        msg = f"Missing required tier module(s): {', '.join(missing_modules)}"
+        print(f"ERROR: {msg}", file=sys.stderr)
+        _write_json_summary(
+            args.json_out,
+            passed=0,
+            failed=0,
+            errors=1,
+            total=len(cases),
+            elapsed_s=0.0,
+            bin_dir=bin_dir,
+            missing_modules=missing_modules,
+            results=[],
+            error_message=msg,
         )
+        return 1
 
     results: List[Dict[str, Any]] = []
     passed = 0
@@ -295,43 +355,66 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     errors = 0
     suite_t0 = time.monotonic()
 
-    for idx, case in enumerate(cases, 1):
-        t0 = time.monotonic()
-        status = "PASS"
-        detail = ""
+    prev_sigterm = None
+    terminating = False
+    if hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(signum: int, _frame: Any) -> None:
+            nonlocal terminating
+            if terminating:
+                return
+            terminating = True
+            raise SystemExit(128 + signum)
+
         try:
-            case.fn(ctx)
-            passed += 1
-        except AssertionError as exc:
-            status = "FAIL"
-            failed += 1
-            detail = traceback.format_exc() if args.verbose else (str(exc) or "AssertionError")
-        except Exception as exc:
-            status = "ERROR"
-            errors += 1
-            detail = (
-                traceback.format_exc()
-                if args.verbose
-                else f"{type(exc).__name__}: {exc}"
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        except ValueError:
+            prev_sigterm = None
+
+    try:
+        for idx, case in enumerate(cases, 1):
+            t0 = time.monotonic()
+            status = "PASS"
+            detail = ""
+            try:
+                case.fn(ctx)
+                passed += 1
+            except AssertionError as exc:
+                status = "FAIL"
+                failed += 1
+                detail = traceback.format_exc() if args.verbose else (str(exc) or "AssertionError")
+            except Exception as exc:
+                status = "ERROR"
+                errors += 1
+                detail = (
+                    traceback.format_exc()
+                    if args.verbose
+                    else f"{type(exc).__name__}: {exc}"
+                )
+            elapsed = time.monotonic() - t0
+            print(
+                f"[{idx}/{len(cases)}] [T{case.tier}] {status:5s} {case.name} ({elapsed:.2f}s)",
+                flush=True,
             )
-        elapsed = time.monotonic() - t0
-        print(
-            f"[{idx}/{len(cases)}] [T{case.tier}] {status:5s} {case.name} ({elapsed:.2f}s)",
-            flush=True,
-        )
-        if detail:
-            for line in detail.rstrip().splitlines():
-                print(f"    {line}", flush=True)
-        results.append(
-            {
-                "name": case.name,
-                "tier": case.tier,
-                "requirement": case.requirement,
-                "status": status,
-                "elapsed_s": round(elapsed, 4),
-                "detail": detail,
-            }
-        )
+            if detail:
+                for line in detail.rstrip().splitlines():
+                    print(f"    {line}", flush=True)
+            results.append(
+                {
+                    "name": case.name,
+                    "tier": case.tier,
+                    "requirement": case.requirement,
+                    "status": status,
+                    "elapsed_s": round(elapsed, 4),
+                    "detail": detail,
+                }
+            )
+    finally:
+        cleanup_active_resources()
+        if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except ValueError:
+                pass
 
     total_elapsed = time.monotonic() - suite_t0
     print(
@@ -352,7 +435,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         results=results,
     )
 
-    return 0 if (failed == 0 and errors == 0 and len(cases) > 0) else 1
+    return 0 if (failed == 0 and errors == 0 and len(cases) > 0 and not missing_modules) else 1
 
 
 if __name__ == "__main__":

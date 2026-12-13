@@ -5,11 +5,11 @@
 #   sudo install -m 0755 target/release/uk-server /usr/local/bin/uk-server
 #   sudo install -d -m 0750 -o uncrowned-king -g uncrowned-king /etc/uncrowned-king
 #   sudo install -m 0600 -o uncrowned-king -g uncrowned-king \
-#       server.toml server-cert.pem server-key.pem /etc/uncrowned-king/
+#       server.toml policy.toml server-cert.pem server-key.pem /etc/uncrowned-king/
 #
 # The mode MUST be 0600: uk-server rejects a server config or private key that
 # is accessible by group or other users (any bit in 0o077) and exits at startup.
-# 0640 does NOT work. The certificate is not secret, but installing all three at
+# 0640 does NOT work. The certificate is not secret, but installing all four at
 # 0600 keeps one rule to remember; the 0750 directory already scopes access.
 #   sudo cp deploy/systemd/uncrowned-king-server.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now uncrowned-king-server

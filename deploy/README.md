@@ -14,8 +14,9 @@ uk-client --config client.toml config-check
 
 Hardened units are in [`systemd/`](systemd/). They run as a dedicated
 `uncrowned-king` system user with `NoNewPrivileges`, `ProtectSystem=strict`, an
-empty capability set, a `@system-service` syscall filter, and bounded
-`LimitNOFILE`/`TasksMax`. Install steps are in the header of each unit file:
+empty capability set, a `@system-service` syscall filter, `LimitNOFILE=1048576`,
+and `TasksMax=infinity` (tunable per host sizing). Install steps are in the
+header of each unit file:
 
 - [`systemd/uncrowned-king-server.service`](systemd/uncrowned-king-server.service)
 - [`systemd/uncrowned-king-client.service`](systemd/uncrowned-king-client.service)
@@ -44,9 +45,10 @@ capabilities are needed.
 ## Kubernetes
 
 [`kubernetes/uncrowned-king-server.yaml`](kubernetes/uncrowned-king-server.yaml)
-is a complete server deployment: Namespace, a policy ConfigMap, a Secret holding
-`server.toml` + certificate + key, a hardened Deployment, and a Service exposing
-the TCP and UDP (QUIC) carrier ports.
+and [`kubernetes/uncrowned-king-client.yaml`](kubernetes/uncrowned-king-client.yaml)
+are complete standalone deployments: Namespace, ConfigMaps, Secrets, hardened
+Deployments, Services, `PodDisruptionBudget`s, and dual-stack `NetworkPolicy`
+manifests.
 
 Key points:
 

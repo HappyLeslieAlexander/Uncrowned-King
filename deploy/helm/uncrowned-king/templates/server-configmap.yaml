@@ -1,36 +1,242 @@
-{{- if .Values.server.enabled }}
+{{- include "uncrowned-king.validate_chart_toggles" . }}
+{{- $serverEnabled := and (kindIs "map" .Values.server) .Values.server.enabled }}
+{{- if $serverEnabled }}
 {{- /* Unknown top-level keys in server.config are rejected: a typo like
      `quic_lisen` would otherwise be silently ignored and the deployment
      would run with defaults instead of the intended value. */}}
-{{- $knownServerFields := list "listen" "quic_listen" "observability_listen" "auth_skew_seconds" "limits" "log_format" "masking" }}
+{{- $knownServerFields := list "listen" "quic_listen" "observability_listen" "auth_skew_seconds" "limits" "log_format" "stealth" "privacy_log" }}
 {{- range $key, $val := .Values.server.config }}
 {{- if not (has $key $knownServerFields) }}
 {{- fail (printf "Unknown server.config field %q (known fields: %s); refusing to silently ignore it" $key (join ", " $knownServerFields)) }}
 {{- end }}
 {{- end }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" .Values.server.config.listen "where" "server.config.listen") }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.config.quic_listen "where" "server.config.quic_listen") }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.config.observability_listen "where" "server.config.observability_listen") }}
+{{- $serverQuicEnabled := not (empty (trim (toString (.Values.server.config.quic_listen | default "")))) }}
+{{- $serverObsEnabled := not (empty (trim (toString (.Values.server.config.observability_listen | default "")))) }}
+{{- if $serverObsEnabled }}
+{{- include "uncrowned-king.validate_observability_host" (dict "addr" .Values.server.config.observability_listen "where" "server.config.observability_listen") }}
+{{- end }}
+{{- if and (hasKey .Values.server.config "log_format") (not (kindIs "invalid" .Values.server.config.log_format)) }}
+{{- if or (not (kindIs "string" .Values.server.config.log_format)) (not (has .Values.server.config.log_format (list "text" "json"))) }}
+{{- fail "server.config.log_format must be one of \"text\" or \"json\"" }}
+{{- end }}
+{{- end }}
+{{- $stealthMode := "" }}
+{{- if and (hasKey .Values.server.config "stealth") (not (kindIs "invalid" .Values.server.config.stealth)) }}
+{{- if not (kindIs "map" .Values.server.config.stealth) }}
+{{- fail (printf "server.config.stealth must be a mapping (got %s)" (kindOf .Values.server.config.stealth)) }}
+{{- end }}
+{{- end }}
+{{- if and (kindIs "map" .Values.server.config.stealth) (not (empty .Values.server.config.stealth)) }}
+{{- $knownStealth := list "mode" "fallback_dest" "fallback_sni" "fallback_connect_timeout_seconds" "fallback_idle_timeout_seconds" "replay_capacity" "server_names" "limit_fallback_upload" "limit_fallback_download" "xver" "max_fallback_connections" "fallback_pinned_cert_sha256" "fallback_verification_ttl_seconds" }}
+{{- $knownFallbackLimit := list "after_bytes" "bytes_per_sec" "burst_bytes" }}
+{{- $stealth := .Values.server.config.stealth }}
+{{- range $key, $val := $stealth }}
+{{- if not (has $key $knownStealth) }}
+{{- fail (printf "Unknown server stealth field %q in server.config.stealth (known: %s)" $key (join ", " $knownStealth)) }}
+{{- end }}
+{{- end }}
+{{- range $limField := list "limit_fallback_upload" "limit_fallback_download" }}
+{{- if and (hasKey $stealth $limField) (not (kindIs "invalid" (index $stealth $limField))) }}
+{{- $limVal := index $stealth $limField }}
+{{- if not (kindIs "map" $limVal) }}
+{{- fail (printf "server.config.stealth.%s must be a mapping (got %s)" $limField (kindOf $limVal)) }}
+{{- end }}
+{{- range $k, $v := $limVal }}
+{{- if not (has $k $knownFallbackLimit) }}
+{{- fail (printf "Unknown server stealth field %q in server.config.stealth.%s (known: %s)" $k $limField (join ", " $knownFallbackLimit)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $rawStealthMode := "" }}
+{{- if and (hasKey $stealth "mode") (not (kindIs "invalid" $stealth.mode)) }}
+{{- $rawStealthMode = $stealth.mode }}
+{{- end }}
+{{- if or (not (kindIs "string" $rawStealthMode)) (not (has $rawStealthMode (list "own_cert" "pinned_self_signed" "reality"))) }}
+{{- fail (printf "server.config.stealth.mode %q must be one of own_cert, pinned_self_signed, reality" (toString $rawStealthMode)) }}
+{{- end }}
+{{- if or (not (hasKey $stealth "fallback_dest")) (kindIs "invalid" $stealth.fallback_dest) (and (kindIs "string" $stealth.fallback_dest) (eq $stealth.fallback_dest "")) }}
+{{- fail "server.config.stealth.fallback_dest is required when server.config.stealth is enabled" }}
+{{- end }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" $stealth.fallback_dest "where" "server.config.stealth.fallback_dest") }}
+{{- if hasKey $stealth "fallback_sni" }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" $stealth.fallback_sni "where" "server.config.stealth.fallback_sni") }}
+{{- end }}
+{{- if $serverQuicEnabled }}
+{{- fail "server.config.quic_listen must be empty when server.config.stealth is enabled (stealth mode uses TCP/TLS 1.3 only)" }}
+{{- end }}
+{{- if not .Values.server.existingStealthKeySecret }}
+{{- fail "Security error: server.existingStealthKeySecret must be set to a Kubernetes Secret containing stealth.key when server.config.stealth is enabled" }}
+{{- end }}
+{{- if and (hasKey $stealth "server_names") (not (kindIs "invalid" $stealth.server_names)) }}
+{{- if not (kindIs "slice" $stealth.server_names) }}
+{{- fail "server.config.stealth.server_names must be a list of valid DNS hostnames" }}
+{{- end }}
+{{- if gt (len $stealth.server_names) 64 }}
+{{- fail (printf "server.config.stealth.server_names has %d entries, which exceeds the maximum of 64" (len $stealth.server_names)) }}
+{{- end }}
+{{- range $item := $stealth.server_names }}
+{{- if not (kindIs "string" $item) }}
+{{- fail "server.config.stealth.server_names entries must be DNS hostname strings" }}
+{{- end }}
+{{- $raw := toString $item }}
+{{- $trimmed := trim $raw }}
+{{- if ne $raw $trimmed }}
+{{- fail (printf "invalid server.config.stealth.server_names entry %q: must not have surrounding whitespace" $raw) }}
+{{- end }}
+{{- if not (and (not (empty $trimmed)) (le (len $trimmed) 253) (mustRegexMatch "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$" $trimmed) (not (mustRegexMatch "(^|\\.)[0-9]+$" $trimmed))) }}
+{{- fail (printf "invalid server.config.stealth.server_names entry %q: expected valid DNS hostname (IP literals are rejected)" $raw) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if eq $stealth.mode "own_cert" }}
+{{- if not (and (hasKey $stealth "server_names") (not (kindIs "invalid" $stealth.server_names)) (kindIs "slice" $stealth.server_names) (not (empty $stealth.server_names))) }}
+{{- fail "server.config.stealth.server_names must be non-empty in own_cert mode" }}
+{{- end }}
+{{- end }}
+{{- if and (hasKey $stealth "fallback_pinned_cert_sha256") (not (kindIs "invalid" $stealth.fallback_pinned_cert_sha256)) }}
+{{- if ne $stealth.mode "own_cert" }}
+{{- fail (printf "server.config.stealth.fallback_pinned_cert_sha256 is only supported when server.config.stealth.mode is \"own_cert\" (got %q)" $stealth.mode) }}
+{{- end }}
+{{- if or (not (kindIs "slice" $stealth.fallback_pinned_cert_sha256)) (empty $stealth.fallback_pinned_cert_sha256) }}
+{{- fail "server.config.stealth.fallback_pinned_cert_sha256 must be a non-empty list when set" }}
+{{- end }}
+{{- range $item := $stealth.fallback_pinned_cert_sha256 }}
+{{- if not (kindIs "string" $item) }}
+{{- fail "server.config.stealth.fallback_pinned_cert_sha256 entries must be strings" }}
+{{- end }}
+{{- $raw := toString $item }}
+{{- $trimmed := trim $raw }}
+{{- if or (empty $trimmed) (mustRegexMatch "[\\r\\n]" $raw) }}
+{{- fail "server.config.stealth.fallback_pinned_cert_sha256 entries must be non-empty single-line strings" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (hasKey $stealth "fallback_verification_ttl_seconds") (not (kindIs "invalid" $stealth.fallback_verification_ttl_seconds)) }}
+{{- if ne $stealth.mode "own_cert" }}
+{{- fail (printf "server.config.stealth.fallback_verification_ttl_seconds is only supported when server.config.stealth.mode is \"own_cert\" (got %q)" $stealth.mode) }}
+{{- end }}
+{{- $rawTtl := $stealth.fallback_verification_ttl_seconds }}
+{{- if not (or (kindIs "int" $rawTtl) (kindIs "int64" $rawTtl) (kindIs "float64" $rawTtl)) }}
+{{- fail "server.config.stealth.fallback_verification_ttl_seconds must be an integer between 5 and 3600" }}
+{{- end }}
+{{- if kindIs "float64" $rawTtl }}
+{{- if or (lt $rawTtl 5.0) (gt $rawTtl 3600.0) }}
+{{- fail "server.config.stealth.fallback_verification_ttl_seconds must be between 5 and 3600" }}
+{{- end }}
+{{- if ne (float64 (int64 $rawTtl)) $rawTtl }}
+{{- fail "server.config.stealth.fallback_verification_ttl_seconds must be an integer between 5 and 3600" }}
+{{- end }}
+{{- end }}
+{{- $ttl := int64 $rawTtl }}
+{{- if or (lt $ttl 5) (gt $ttl 3600) }}
+{{- fail (printf "server.config.stealth.fallback_verification_ttl_seconds must be between 5 and 3600 (got %d)" $ttl) }}
+{{- end }}
+{{- end }}
+{{- $stealthMode = $stealth.mode }}
+{{- end }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.server.existingFallbackCaSecret "where" "server.existingFallbackCaSecret") }}
+{{- if .Values.server.existingFallbackCaSecret }}
+{{- if ne $stealthMode "own_cert" }}
+{{- fail (printf "server.existingFallbackCaSecret is only supported when server.config.stealth.mode is \"own_cert\" (got %q)" ($stealthMode | default "disabled")) }}
+{{- end }}
+{{- end }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.server.existingStealthKeySecret "where" "server.existingStealthKeySecret") }}
+{{- if and .Values.server.existingStealthKeySecret (empty $stealthMode) }}
+{{- fail "server.existingStealthKeySecret is only supported when server.config.stealth is enabled" }}
+{{- end }}
+{{- $policyRules := list }}
+{{- if and (hasKey .Values.server "policy") (not (kindIs "invalid" .Values.server.policy)) }}
+{{- if not (kindIs "map" .Values.server.policy) }}
+{{- fail "server.policy must be a mapping containing rules" }}
+{{- end }}
+{{- range $pk, $pv := .Values.server.policy }}
+{{- if ne $pk "rules" }}
+{{- fail (printf "Unknown server.policy field %q (known fields: rules); refusing to silently ignore it" $pk) }}
+{{- end }}
+{{- end }}
+{{- if and (hasKey .Values.server.policy "rules") (not (kindIs "invalid" .Values.server.policy.rules)) }}
+{{- if not (kindIs "slice" .Values.server.policy.rules) }}
+{{- fail "server.policy.rules must be a list of policy rule objects" }}
+{{- end }}
+{{- $knownPolicyRuleFields := list "action" "key_id" "policy_group" "domain" "domain_suffix" "cidr" "port_start" "port_end" "private" }}
+{{- range $idx, $rule := .Values.server.policy.rules }}
+{{- if not (kindIs "map" $rule) }}
+{{- fail (printf "server.policy.rules[%d] must be a mapping" $idx) }}
+{{- end }}
+{{- range $rk, $rv := $rule }}
+{{- if not (has $rk $knownPolicyRuleFields) }}
+{{- fail (printf "Unknown server.policy.rules[%d] field %q (known fields: %s); refusing to silently ignore it" $idx $rk (join ", " $knownPolicyRuleFields)) }}
+{{- end }}
+{{- end }}
+{{- if and (hasKey $rule "private") (not (kindIs "invalid" $rule.private)) }}
+{{- include "uncrowned-king.validate_bool" (dict "value" $rule.private "where" "server.policy.rules[].private") }}
+{{- end }}
+{{- $hasPortStart := and (hasKey $rule "port_start") (not (kindIs "invalid" $rule.port_start)) }}
+{{- $hasPortEnd := and (hasKey $rule "port_end") (not (kindIs "invalid" $rule.port_end)) }}
+{{- range $portField := list "port_start" "port_end" }}
+{{- if and (hasKey $rule $portField) (not (kindIs "invalid" (index $rule $portField))) }}
+{{- include "uncrowned-king.validate_port" (dict "value" (index $rule $portField) "where" (printf "server.policy.rules[].%s" $portField)) }}
+{{- end }}
+{{- end }}
+{{- if ne $hasPortStart $hasPortEnd }}
+{{- fail (printf "server.policy.rules[%d]: port_start and port_end must either both be set or both be omitted" $idx) }}
+{{- end }}
+{{- if and $hasPortStart $hasPortEnd }}
+{{- if gt (int64 $rule.port_start) (int64 $rule.port_end) }}
+{{- fail (printf "server.policy.rules[%d]: port_start (%d) must be <= port_end (%d)" $idx (int64 $rule.port_start) (int64 $rule.port_end)) }}
+{{- end }}
+{{- end }}
+{{- range $strField := list "key_id" "policy_group" "domain" "domain_suffix" "cidr" }}
+{{- if and (hasKey $rule $strField) (not (kindIs "invalid" (index $rule $strField))) }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" (index $rule $strField) "where" (printf "server.policy.rules[%d].%s" $idx $strField)) }}
+{{- end }}
+{{- end }}
+{{- if or (not (hasKey $rule "action")) (not (kindIs "string" $rule.action)) (not (has (lower $rule.action) (list "allow" "deny"))) }}
+{{- fail (printf "server.policy.rules[%d].action must be \"allow\" or \"deny\"" $idx) }}
+{{- end }}
+{{- end }}
+{{- $policyRules = .Values.server.policy.rules }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "uncrowned-king.server.fullname" . }}-config
+  name: {{ printf "%s-config" (include "uncrowned-king.server.fullname" .) | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
 data:
   server.toml: |
-    listen = "{{ .Values.server.config.listen }}"
-    {{- if .Values.server.config.quic_listen }}
-    quic_listen = "{{ .Values.server.config.quic_listen }}"
+    listen = {{ toString .Values.server.config.listen | toJson }}
+    {{- if $serverQuicEnabled }}
+    quic_listen = {{ toString .Values.server.config.quic_listen | toJson }}
     {{- end }}
-    {{- if .Values.server.config.observability_listen }}
-    observability_listen = "{{ .Values.server.config.observability_listen }}"
+    {{- if $serverObsEnabled }}
+    observability_listen = {{ toString .Values.server.config.observability_listen | toJson }}
     {{- end }}
+    {{- if ne $stealthMode "reality" }}
     cert_path = "/etc/uncrowned-king/tls/tls.crt"
     key_path = "/etc/uncrowned-king/tls/tls.key"
+    {{- end }}
     policy_path = "/etc/uncrowned-king/policy/policy.toml"
     {{- if not (kindIs "invalid" .Values.server.config.auth_skew_seconds) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.server.config.auth_skew_seconds "where" "server.config.auth_skew_seconds") }}
     auth_skew_seconds = {{ int64 .Values.server.config.auth_skew_seconds }}
     {{- end }}
+    {{- if not (kindIs "invalid" .Values.server.config.privacy_log) }}
+    {{- include "uncrowned-king.validate_bool" (dict "value" .Values.server.config.privacy_log "where" "server.config.privacy_log") }}
+    privacy_log = {{ .Values.server.config.privacy_log }}
+    {{- end }}
 
-    {{- if .Values.server.config.limits }}
+    {{- if and (hasKey .Values.server.config "limits") (not (kindIs "invalid" .Values.server.config.limits)) }}
+    {{- if not (kindIs "map" .Values.server.config.limits) }}
+    {{- fail (printf "server.config.limits must be a mapping (got %s)" (kindOf .Values.server.config.limits)) }}
+    {{- end }}
+    {{- end }}
+    {{- if and (kindIs "map" .Values.server.config.limits) (not (empty .Values.server.config.limits)) }}
     {{- $knownLimits := list "max_pre_auth_bytes" "max_frame_size" "max_sessions" "max_handshakes" "max_pre_auth_connections" "max_pre_auth_per_source" "max_streams" "max_udp_flows" "max_outbound_dials_per_session" "max_buffered_bytes_per_session" "max_buffered_bytes_per_flow" "max_total_streams" "max_total_buffered_bytes" "relay_buffer_size" "idle_timeout_seconds" "handshake_timeout_seconds" "target_connect_timeout_seconds" "tcp_half_close_timeout_seconds" "carrier_write_timeout_seconds" "tcp_keepalive_seconds" "udp_flow_idle_timeout_seconds" "shutdown_timeout_seconds" "auth_rate_limit_failures" "auth_rate_limit_window_seconds" "auth_rate_limit_ban_seconds" "auth_rate_limit_global_failures" "auth_rate_limit_allowlist" "replay_cache_window_seconds" "replay_cache_max_entries" "quic_stream_receive_window" "quic_connection_receive_window" }}
     [limits]
     {{- range $key, $val := .Values.server.config.limits }}
@@ -39,78 +245,136 @@ data:
     {{- end }}
     {{- if not (kindIs "invalid" $val) }}
     {{- if eq $key "auth_rate_limit_allowlist" }}
-    {{ $key }} = [{{ range $item := $val }}"{{ $item }}", {{ end }}]
+    {{- if not (kindIs "slice" $val) }}
+    {{- fail "server.config.limits.auth_rate_limit_allowlist must be a list of CIDR/IP strings" }}
+    {{- end }}
+    {{- range $item := $val }}
+    {{- if not (kindIs "string" $item) }}
+    {{- fail "server.config.limits.auth_rate_limit_allowlist entries must be strings" }}
+    {{- end }}
+    {{- end }}
+    {{ $key }} = [{{ range $idx, $item := $val }}{{ if $idx }}, {{ end }}{{ toString $item | toJson }}{{ end }}]
     {{- else }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $val "where" (printf "server.config.limits.%s" $key)) }}
+    {{- if and (eq $key "shutdown_timeout_seconds") (eq (int64 $val) 0) }}
+    {{- fail "Configuration error: server.config.limits.shutdown_timeout_seconds must be >= 1 in Kubernetes deployments (0 requests unbounded drain, which Kubernetes terminationGracePeriodSeconds cannot honor)" }}
+    {{- end }}
     {{ $key }} = {{ int64 $val }}
     {{- end }}
     {{- end }}
     {{- end }}
     {{- end }}
 
-    {{- if .Values.server.config.masking }}
-    {{- $knownMasking := list "enabled" "replay_identities" "quic" "quic_key_id" }}
-    {{- $masking := .Values.server.config.masking }}
-    [masking]
-    {{- range $key, $val := $masking }}
-    {{- if not (has $key $knownMasking) }}
-    {{- fail (printf "Unknown server masking field %q in server.config.masking (known: enabled, replay_identities, quic, quic_key_id)" $key) }}
+    {{- if and (kindIs "map" .Values.server.config.stealth) (not (empty .Values.server.config.stealth)) }}
+    {{- $stealth := .Values.server.config.stealth }}
+    [stealth]
+    mode = {{ toString $stealth.mode | toJson }}
+    private_key_path = "/etc/uncrowned-king/stealth/stealth.key"
+    fallback_dest = {{ toString $stealth.fallback_dest | toJson }}
+    {{- if $stealth.fallback_sni }}
+    fallback_sni = {{ toString $stealth.fallback_sni | toJson }}
+    {{- end }}
+    {{- if $stealth.server_names }}
+    server_names = [{{ range $idx, $item := $stealth.server_names }}{{ if $idx }}, {{ end }}{{ trim (toString $item) | toJson }}{{ end }}]
+    {{- end }}
+    {{- if .Values.server.existingFallbackCaSecret }}
+    fallback_ca_cert_path = "/etc/uncrowned-king/fallback-ca/ca.crt"
+    {{- end }}
+    {{- if $stealth.fallback_pinned_cert_sha256 }}
+    fallback_pinned_cert_sha256 = [{{ range $idx, $item := $stealth.fallback_pinned_cert_sha256 }}{{ if $idx }}, {{ end }}{{ trim (toString $item) | toJson }}{{ end }}]
+    {{- end }}
+    {{- if and (hasKey $stealth "fallback_verification_ttl_seconds") (not (kindIs "invalid" $stealth.fallback_verification_ttl_seconds)) }}
+    fallback_verification_ttl_seconds = {{ int64 $stealth.fallback_verification_ttl_seconds }}
+    {{- end }}
+    {{- if not (kindIs "invalid" $stealth.fallback_connect_timeout_seconds) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.fallback_connect_timeout_seconds "where" "server.config.stealth.fallback_connect_timeout_seconds") }}
+    fallback_connect_timeout_seconds = {{ int64 $stealth.fallback_connect_timeout_seconds }}
+    {{- end }}
+    {{- if not (kindIs "invalid" $stealth.fallback_idle_timeout_seconds) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.fallback_idle_timeout_seconds "where" "server.config.stealth.fallback_idle_timeout_seconds") }}
+    fallback_idle_timeout_seconds = {{ int64 $stealth.fallback_idle_timeout_seconds }}
+    {{- end }}
+    {{- if not (kindIs "invalid" $stealth.replay_capacity) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.replay_capacity "where" "server.config.stealth.replay_capacity") }}
+    replay_capacity = {{ int64 $stealth.replay_capacity }}
+    {{- end }}
+    {{- if not (kindIs "invalid" $stealth.xver) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.xver "where" "server.config.stealth.xver") }}
+    {{- if gt (int64 $stealth.xver) 2 }}
+    {{- fail (printf "server.config.stealth.xver must be 0, 1, or 2 (got %d)" (int64 $stealth.xver)) }}
+    {{- end }}
+    xver = {{ int64 $stealth.xver }}
+    {{- end }}
+    {{- if not (kindIs "invalid" $stealth.max_fallback_connections) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.max_fallback_connections "where" "server.config.stealth.max_fallback_connections") }}
+    max_fallback_connections = {{ int64 $stealth.max_fallback_connections }}
+    {{- end }}
+    {{- if $stealth.limit_fallback_upload }}
+    [stealth.limit_fallback_upload]
+    {{- if not (kindIs "invalid" $stealth.limit_fallback_upload.after_bytes) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.limit_fallback_upload.after_bytes "where" "server.config.stealth.limit_fallback_upload.after_bytes") }}
+    after_bytes = {{ int64 $stealth.limit_fallback_upload.after_bytes }}
+    {{- end }}
+    {{- if not (kindIs "invalid" $stealth.limit_fallback_upload.bytes_per_sec) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.limit_fallback_upload.bytes_per_sec "where" "server.config.stealth.limit_fallback_upload.bytes_per_sec") }}
+    bytes_per_sec = {{ int64 $stealth.limit_fallback_upload.bytes_per_sec }}
+    {{- end }}
+    {{- if not (kindIs "invalid" $stealth.limit_fallback_upload.burst_bytes) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.limit_fallback_upload.burst_bytes "where" "server.config.stealth.limit_fallback_upload.burst_bytes") }}
+    burst_bytes = {{ int64 $stealth.limit_fallback_upload.burst_bytes }}
     {{- end }}
     {{- end }}
-    {{- if kindIs "invalid" $masking.enabled }}
-    {{- fail "server.config.masking.enabled must be set explicitly (true or false)" }}
+    {{- if $stealth.limit_fallback_download }}
+    [stealth.limit_fallback_download]
+    {{- if not (kindIs "invalid" $stealth.limit_fallback_download.after_bytes) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.limit_fallback_download.after_bytes "where" "server.config.stealth.limit_fallback_download.after_bytes") }}
+    after_bytes = {{ int64 $stealth.limit_fallback_download.after_bytes }}
     {{- end }}
-    enabled = {{ $masking.enabled }}
-    {{- if not (kindIs "invalid" $masking.replay_identities) }}
-    replay_identities = {{ int64 $masking.replay_identities }}
+    {{- if not (kindIs "invalid" $stealth.limit_fallback_download.bytes_per_sec) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.limit_fallback_download.bytes_per_sec "where" "server.config.stealth.limit_fallback_download.bytes_per_sec") }}
+    bytes_per_sec = {{ int64 $stealth.limit_fallback_download.bytes_per_sec }}
     {{- end }}
-    {{- if $masking.quic }}
-    quic = {{ $masking.quic }}
-    {{- if not $masking.quic_key_id }}
-    {{- fail "server.config.masking.quic_key_id is required when masking.quic is enabled" }}
+    {{- if not (kindIs "invalid" $stealth.limit_fallback_download.burst_bytes) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" $stealth.limit_fallback_download.burst_bytes "where" "server.config.stealth.limit_fallback_download.burst_bytes") }}
+    burst_bytes = {{ int64 $stealth.limit_fallback_download.burst_bytes }}
     {{- end }}
-    {{- if not .Values.server.existingSecret }}
-    {{- $credKeyIds := list }}
-    {{- range .Values.server.credentials }}
-    {{- $credKeyId := .key_id | default .id | default .keyId }}
-    {{- if $credKeyId }}
-    {{- $credKeyIds = append $credKeyIds $credKeyId }}
-    {{- end }}
-    {{- end }}
-    {{- if not (has $masking.quic_key_id $credKeyIds) }}
-    {{- fail (printf "server.config.masking.quic_key_id %q must name a key in server.credentials" $masking.quic_key_id) }}
-    {{- end }}
-    {{- end }}
-    quic_key_id = "{{ $masking.quic_key_id }}"
     {{- end }}
     {{- end }}
 
   policy.toml: |
-    {{- range .Values.server.policy.rules }}
+    {{- if empty $policyRules }}
+    rules = []
+    {{- else }}
+    {{- range $policyRules }}
     [[rules]]
-    action = "{{ .action }}"
-    {{- if .key_id }}
-    key_id = "{{ .key_id }}"
+    action = {{ toString .action | toJson }}
+    {{- if and (hasKey . "key_id") (not (kindIs "invalid" .key_id)) }}
+    key_id = {{ toString .key_id | toJson }}
     {{- end }}
-    {{- if .policy_group }}
-    policy_group = "{{ .policy_group }}"
+    {{- if and (hasKey . "policy_group") (not (kindIs "invalid" .policy_group)) }}
+    policy_group = {{ toString .policy_group | toJson }}
     {{- end }}
-    {{- if .cidr }}
-    cidr = "{{ .cidr }}"
+    {{- if and (hasKey . "cidr") (not (kindIs "invalid" .cidr)) }}
+    cidr = {{ toString .cidr | toJson }}
     {{- end }}
-    {{- if .domain }}
-    domain = "{{ .domain }}"
+    {{- if and (hasKey . "domain") (not (kindIs "invalid" .domain)) }}
+    domain = {{ toString .domain | toJson }}
     {{- end }}
-    {{- if .domain_suffix }}
-    domain_suffix = "{{ .domain_suffix }}"
+    {{- if and (hasKey . "domain_suffix") (not (kindIs "invalid" .domain_suffix)) }}
+    domain_suffix = {{ toString .domain_suffix | toJson }}
     {{- end }}
-    {{- if .port_start }}
+    {{- if and (hasKey . "port_start") (not (kindIs "invalid" .port_start)) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" .port_start "where" "server.policy.rules[].port_start") }}
     port_start = {{ int64 .port_start }}
     {{- end }}
-    {{- if .port_end }}
+    {{- if and (hasKey . "port_end") (not (kindIs "invalid" .port_end)) }}
+    {{- include "uncrowned-king.validate_non_negative_int" (dict "value" .port_end "where" "server.policy.rules[].port_end") }}
     port_end = {{ int64 .port_end }}
     {{- end }}
-    {{- if hasKey . "private" }}
+    {{- if and (hasKey . "private") (not (kindIs "invalid" .private)) }}
+    {{- include "uncrowned-king.validate_bool" (dict "value" .private "where" "server.policy.rules[].private") }}
     private = {{ .private }}
+    {{- end }}
     {{- end }}
     {{- end }}
 {{- end }}

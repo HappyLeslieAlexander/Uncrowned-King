@@ -136,29 +136,10 @@ pub fn server_config_with_idle_timeout(
 /// Builds a QUIC server config from a TLS 1.3 rustls config and sets transport
 /// idle timeout and receive window parameters.
 pub fn server_config_with_transport_params(
-    rustls_config: RustlsServerConfig,
-    idle_timeout: Option<Duration>,
-    stream_receive_window: u32,
-    connection_receive_window: u32,
-) -> Result<QuinnServerConfig, QuicError> {
-    server_config_with_transport_params_masked(
-        rustls_config,
-        idle_timeout,
-        stream_receive_window,
-        connection_receive_window,
-        false,
-    )
-}
-
-/// Builds a QUIC server config with masking-aware transport parameters: when
-/// the endpoint socket is masked, MTU discovery is capped so a masked
-/// datagram (segment + nonce) never exceeds the unmasked path-MTU budget.
-pub fn server_config_with_transport_params_masked(
     mut rustls_config: RustlsServerConfig,
     idle_timeout: Option<Duration>,
     stream_receive_window: u32,
     connection_receive_window: u32,
-    masked: bool,
 ) -> Result<QuinnServerConfig, QuicError> {
     if connection_receive_window < stream_receive_window {
         return Err(
@@ -177,9 +158,6 @@ pub fn server_config_with_transport_params_masked(
     transport.stream_receive_window(quinn::VarInt::from_u32(stream_receive_window));
     transport.receive_window(quinn::VarInt::from_u32(connection_receive_window));
     transport.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECEIVE_BUFFER_SIZE));
-    if masked {
-        uk_mask::udp::apply_masked_mtu(&mut transport);
-    }
     let quic_idle_timeout = idle_timeout
         .map(quinn::IdleTimeout::try_from)
         .transpose()
@@ -192,38 +170,16 @@ pub fn server_config_with_transport_params_masked(
 
 /// Binds a QUIC server endpoint to `addr` using the tokio runtime.
 pub fn bind_endpoint(config: QuinnServerConfig, addr: SocketAddr) -> Result<Endpoint, QuicError> {
-    bind_endpoint_masked(config, addr, None)
-}
-
-/// Binds a QUIC server endpoint, optionally wrapping the socket in the
-/// transport masking layer under the designated credential's keys.
-pub fn bind_endpoint_masked(
-    config: QuinnServerConfig,
-    addr: SocketAddr,
-    mask_keys: Option<std::sync::Arc<uk_mask::MaskKeys>>,
-) -> Result<Endpoint, QuicError> {
     let socket = std::net::UdpSocket::bind(addr)
         .map_err(|err| format!("failed to bind QUIC endpoint to {addr}: {err}"))?;
     let runtime =
         default_runtime().ok_or("no compatible async runtime found for the QUIC endpoint")?;
-    let endpoint = match mask_keys {
-        None => Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(config),
-            socket,
-            runtime,
-        ),
-        Some(keys) => {
-            let endpoint_config = uk_mask::udp::masked_endpoint_config()
-                .map_err(|err| format!("failed to build masked QUIC endpoint config: {err}"))?;
-            let wrapped = runtime
-                .wrap_udp_socket(socket)
-                .map_err(|err| format!("failed to wrap QUIC socket: {err}"))?;
-            let masked =
-                uk_mask::udp::MaskedUdpSocket::new_server(wrapped, &keys, &mut rand::rngs::OsRng);
-            Endpoint::new_with_abstract_socket(endpoint_config, Some(config), masked, runtime)
-        }
-    }
+    let endpoint = Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(config),
+        socket,
+        runtime,
+    )
     .map_err(|err| format!("failed to create QUIC endpoint: {err}"))?;
     Ok(endpoint)
 }
@@ -395,7 +351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_endpoint_masked_sets_reduced_max_udp_payload_size_when_masked() {
+    async fn bind_endpoint_keeps_default_udp_payload_size() {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls_config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -404,40 +360,19 @@ mod tests {
             .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-        let unmasked_config = server_config_with_transport_params_masked(
-            tls_config.clone(),
-            None,
-            DEFAULT_QUIC_STREAM_RECEIVE_WINDOW,
-            DEFAULT_QUIC_CONNECTION_RECEIVE_WINDOW,
-            false,
-        )
-        .unwrap();
-        let unmasked_endpoint = bind_endpoint_masked(unmasked_config, addr, None).unwrap();
-        assert!(
-            format!("{unmasked_endpoint:?}").contains("max_udp_payload_size: 1472"),
-            "unmasked endpoint must keep default 1472 payload size"
-        );
-        unmasked_endpoint.close(0_u32.into(), b"done");
-        unmasked_endpoint.wait_idle().await;
-
-        let masked_config = server_config_with_transport_params_masked(
+        let quic_config = server_config_with_transport_params(
             tls_config,
             None,
             DEFAULT_QUIC_STREAM_RECEIVE_WINDOW,
             DEFAULT_QUIC_CONNECTION_RECEIVE_WINDOW,
-            true,
         )
         .unwrap();
-        let keys = Arc::new(uk_mask::MaskKeys::derive(
-            b"quic-key",
-            b"0123456789abcdef0123456789abcdef",
-        ));
-        let masked_endpoint = bind_endpoint_masked(masked_config, addr, Some(keys)).unwrap();
+        let endpoint = bind_endpoint(quic_config, addr).unwrap();
         assert!(
-            format!("{masked_endpoint:?}").contains("max_udp_payload_size: 1460"),
-            "masked endpoint must subtract 12-byte nonce overhead (1472 -> 1460)"
+            format!("{endpoint:?}").contains("max_udp_payload_size: 1472"),
+            "endpoint must keep default 1472 payload size"
         );
-        masked_endpoint.close(0_u32.into(), b"done");
-        masked_endpoint.wait_idle().await;
+        endpoint.close(0_u32.into(), b"done");
+        endpoint.wait_idle().await;
     }
 }

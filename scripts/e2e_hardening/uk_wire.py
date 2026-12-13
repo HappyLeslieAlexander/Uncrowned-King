@@ -9,14 +9,16 @@ from enum import Enum
 import errno
 import hashlib
 import hmac
+import logging
 import os
+from pathlib import Path
 import random
 import selectors
 import socket
 import struct
 import threading
 import time
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 # ---------------------------------------------------------------------------
 # Wire constants (matching crates/uk-mask, uk-proto, uk-auth)
@@ -44,6 +46,31 @@ ALPN_UK1 = b"uk/1"
 _DEFAULT_X25519_PUB = bytes.fromhex(
     "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
 )
+
+_logger = logging.getLogger(__name__)
+
+_TRANSIENT_ACCEPT_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EINTR", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "EWOULDBLOCK", None),
+        getattr(errno, "ECONNABORTED", None),
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "EPROTO", None),
+    )
+    if code is not None
+)
+
+
+def _is_transient_accept_error(exc: OSError) -> bool:
+    return (
+        isinstance(
+            exc,
+            (BlockingIOError, ConnectionAbortedError, ConnectionResetError, InterruptedError),
+        )
+        or exc.errno in _TRANSIENT_ACCEPT_ERRNOS
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -608,7 +635,8 @@ def _connect_socket(
         sock = socket.socket(family, socktype, proto)
         try:
             sock.settimeout(timeout)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if family in (socket.AF_INET, socket.AF_INET6):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if bind_addr is not None:
                 sock.bind(bind_addr)
             sock.connect(sockaddr)
@@ -1252,28 +1280,81 @@ def _decode_socks5_addr_from_socket(sock: socket.socket) -> Tuple[str, int]:
     return addr, port
 
 
+def _connect_socks_endpoint(
+    socks_host: Optional[str],
+    socks_port: Optional[int],
+    unix_socket: Optional[Union[str, Path]] = None,
+    timeout: float = 10.0,
+) -> socket.socket:
+    if unix_socket is not None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(str(unix_socket))
+            return sock
+        except Exception:
+            sock.close()
+            raise
+    if socks_host is None or socks_port is None:
+        raise ValueError("socks_host and socks_port are required when unix_socket is None")
+    return _connect_socket(socks_host, socks_port, timeout=timeout)
+
+
 class Socks5Client:
     """Minimal pure-stdlib SOCKS5 TCP CONNECT and UDP ASSOCIATE client."""
 
     @staticmethod
-    def _greeting(sock: socket.socket) -> None:
-        sock.sendall(b"\x05\x01\x00")
+    def _greeting(
+        sock: socket.socket,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+    ) -> None:
+        if username is None and password is None:
+            sock.sendall(b"\x05\x01\x00")
+            resp = _recv_exact(sock, 2)
+            if resp != b"\x05\x00":
+                raise Socks5Error(
+                    resp[1] if len(resp) > 1 else 0xFF, f"auth failed: {resp!r}"
+                )
+            return
+        if username is None or password is None:
+            raise ValueError("both username and password must be provided for RFC 1929 auth")
+        u_b = username.encode("utf-8")
+        p_b = password.encode("utf-8")
+        if len(u_b) > 255 or len(p_b) > 255:
+            raise ValueError("SOCKS5 username/password must be <= 255 UTF-8 bytes")
+        sock.sendall(b"\x05\x01\x02")
         resp = _recv_exact(sock, 2)
-        if resp != b"\x05\x00":
-            raise Socks5Error(resp[1] if len(resp) > 1 else 0xFF, f"auth failed: {resp!r}")
+        if resp != b"\x05\x02":
+            raise Socks5Error(
+                resp[1] if len(resp) > 1 else 0xFF, f"auth method rejected: {resp!r}"
+            )
+        sock.sendall(b"\x01" + bytes([len(u_b)]) + u_b + bytes([len(p_b)]) + p_b)
+        auth_resp = _recv_exact(sock, 2)
+        if auth_resp != b"\x01\x00":
+            raise Socks5Error(
+                auth_resp[1] if len(auth_resp) > 1 else 0xFF,
+                f"RFC 1929 auth failed: {auth_resp!r}",
+            )
 
     @classmethod
     def socks5_connect(
         cls,
-        socks_host: str,
-        socks_port: int,
+        socks_host: Optional[str],
+        socks_port: Optional[int],
         target_host: str,
         target_port: int,
         timeout: float = 10.0,
+        *,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        unix_socket: Optional[Union[str, Path]] = None,
     ) -> socket.socket:
-        sock = _connect_socket(socks_host, socks_port, timeout=timeout)
+        sock = _connect_socks_endpoint(
+            socks_host, socks_port, unix_socket=unix_socket, timeout=timeout
+        )
         try:
-            cls._greeting(sock)
+            cls._greeting(sock, username=username, password=password)
             req = b"\x05\x01\x00" + _encode_socks5_addr(target_host, target_port)
             sock.sendall(req)
             _decode_socks5_addr_from_socket(sock)
@@ -1285,16 +1366,27 @@ class Socks5Client:
     @classmethod
     def socks5_echo(
         cls,
-        socks_host: str,
-        socks_port: int,
+        socks_host: Optional[str],
+        socks_port: Optional[int],
         target_host: str,
         target_port: int,
         data: bytes,
         timeout: float = 15.0,
         shutdown_wr_after_send: bool = True,
+        *,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        unix_socket: Optional[Union[str, Path]] = None,
     ) -> bytes:
         sock = cls.socks5_connect(
-            socks_host, socks_port, target_host, target_port, timeout=timeout
+            socks_host,
+            socks_port,
+            target_host,
+            target_port,
+            timeout=timeout,
+            username=username,
+            password=password,
+            unix_socket=unix_socket,
         )
         try:
             sock.settimeout(timeout)
@@ -1317,16 +1409,27 @@ class Socks5Client:
     def _http_request(
         cls,
         method: str,
-        socks_host: str,
-        socks_port: int,
+        socks_host: Optional[str],
+        socks_port: Optional[int],
         target_host: str,
         target_port: int,
         path: str = "/",
         body: bytes = b"",
         timeout: float = 15.0,
+        *,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        unix_socket: Optional[Union[str, Path]] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
         sock = cls.socks5_connect(
-            socks_host, socks_port, target_host, target_port, timeout=timeout
+            socks_host,
+            socks_port,
+            target_host,
+            target_port,
+            timeout=timeout,
+            username=username,
+            password=password,
+            unix_socket=unix_socket,
         )
         try:
             sock.settimeout(timeout)
@@ -1369,27 +1472,44 @@ class Socks5Client:
     @classmethod
     def socks5_http_get(
         cls,
-        socks_host: str,
-        socks_port: int,
+        socks_host: Optional[str],
+        socks_port: Optional[int],
         target_host: str,
         target_port: int,
         path: str = "/",
         timeout: float = 15.0,
+        *,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        unix_socket: Optional[Union[str, Path]] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
         return cls._http_request(
-            "GET", socks_host, socks_port, target_host, target_port, path=path, timeout=timeout
+            "GET",
+            socks_host,
+            socks_port,
+            target_host,
+            target_port,
+            path=path,
+            timeout=timeout,
+            username=username,
+            password=password,
+            unix_socket=unix_socket,
         )
 
     @classmethod
     def socks5_http_post(
         cls,
-        socks_host: str,
-        socks_port: int,
+        socks_host: Optional[str],
+        socks_port: Optional[int],
         target_host: str,
         target_port: int,
         path: str = "/echo",
         body: bytes = b"",
         timeout: float = 15.0,
+        *,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        unix_socket: Optional[Union[str, Path]] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
         return cls._http_request(
             "POST",
@@ -1400,22 +1520,34 @@ class Socks5Client:
             path=path,
             body=body,
             timeout=timeout,
+            username=username,
+            password=password,
+            unix_socket=unix_socket,
         )
 
     @classmethod
     def socks5_udp_associate(
         cls,
-        socks_host: str,
-        socks_port: int,
+        socks_host: Optional[str],
+        socks_port: Optional[int],
         timeout: float = 10.0,
+        *,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        unix_socket: Optional[Union[str, Path]] = None,
     ) -> Tuple[socket.socket, socket.socket, Tuple[str, int]]:
-        ctrl = _connect_socket(socks_host, socks_port, timeout=timeout)
+        ctrl = _connect_socks_endpoint(
+            socks_host, socks_port, unix_socket=unix_socket, timeout=timeout
+        )
         try:
-            cls._greeting(ctrl)
+            cls._greeting(ctrl, username=username, password=password)
             ctrl.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
             relay_ip, relay_port = _decode_socks5_addr_from_socket(ctrl)
             if relay_ip in ("0.0.0.0", "::"):
-                relay_ip = socks_host
+                if socks_host:
+                    relay_ip = socks_host
+                else:
+                    relay_ip = "::1" if relay_ip == "::" else "127.0.0.1"
             family = socket.AF_INET6 if ":" in relay_ip else socket.AF_INET
             udp_sock = socket.socket(family, socket.SOCK_DGRAM)
             udp_sock.settimeout(timeout)
@@ -1428,15 +1560,24 @@ class Socks5Client:
     @classmethod
     def socks5_udp_exchange(
         cls,
-        socks_host: str,
-        socks_port: int,
+        socks_host: Optional[str],
+        socks_port: Optional[int],
         target_host: str,
         target_port: int,
         payloads: Sequence[bytes],
         timeout: float = 10.0,
+        *,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        unix_socket: Optional[Union[str, Path]] = None,
     ) -> List[bytes]:
         ctrl, udp_sock, relay = cls.socks5_udp_associate(
-            socks_host, socks_port, timeout=timeout
+            socks_host,
+            socks_port,
+            timeout=timeout,
+            username=username,
+            password=password,
+            unix_socket=unix_socket,
         )
         results: List[bytes] = []
         try:
@@ -1499,6 +1640,7 @@ class TransparentFirstSegmentProxy:
         self._first_event = threading.Event()
         self._lock = threading.Lock()
         self.first_segments: List[bytes] = []
+        self.transient_accept_errors: int = 0
         self._threads: List[threading.Thread] = []
         self._accept_thread: Optional[threading.Thread] = None
 
@@ -1544,19 +1686,38 @@ class TransparentFirstSegmentProxy:
         return seg
 
     def _accept_loop(self) -> None:
+        if self._stop_event.is_set():
+            return
         sel = selectors.DefaultSelector()
         try:
-            sel.register(self._listener, selectors.EVENT_READ)
+            try:
+                sel.register(self._listener, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                return
             while not self._stop_event.is_set():
                 try:
                     events = sel.select(timeout=0.05)
-                except (OSError, ValueError):
+                except OSError as exc:
+                    if not self._stop_event.is_set() and exc.errno == errno.EINTR:
+                        continue
+                    break
+                except ValueError:
                     break
                 if not events:
                     continue
+                if self._stop_event.is_set():
+                    break
                 try:
                     cli, _addr = self._listener.accept()
-                except OSError:
+                except OSError as exc:
+                    if self._stop_event.is_set():
+                        break
+                    if _is_transient_accept_error(exc):
+                        self.transient_accept_errors += 1
+                        _logger.debug(
+                            "TransparentFirstSegmentProxy transient accept error: %s", exc
+                        )
+                        continue
                     break
                 t = threading.Thread(
                     target=self._relay_conn, args=(cli,), daemon=True
@@ -1707,6 +1868,7 @@ class StallProxy:
         self._lock = threading.Lock()
         self.sessions: List[StallSessionRecord] = []
         self._session_added = threading.Event()
+        self.transient_accept_errors: int = 0
         self._threads: List[threading.Thread] = []
         self._accept_thread: Optional[threading.Thread] = None
 
@@ -1753,19 +1915,36 @@ class StallProxy:
         return rec
 
     def _accept_loop(self) -> None:
+        if self._stop_event.is_set():
+            return
         sel = selectors.DefaultSelector()
         try:
-            sel.register(self._listener, selectors.EVENT_READ)
+            try:
+                sel.register(self._listener, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                return
             while not self._stop_event.is_set():
                 try:
                     events = sel.select(timeout=0.05)
-                except (OSError, ValueError):
+                except OSError as exc:
+                    if not self._stop_event.is_set() and exc.errno == errno.EINTR:
+                        continue
+                    break
+                except ValueError:
                     break
                 if not events:
                     continue
+                if self._stop_event.is_set():
+                    break
                 try:
                     cli, _addr = self._listener.accept()
-                except OSError:
+                except OSError as exc:
+                    if self._stop_event.is_set():
+                        break
+                    if _is_transient_accept_error(exc):
+                        self.transient_accept_errors += 1
+                        _logger.debug("StallProxy transient accept error: %s", exc)
+                        continue
                     break
                 t = threading.Thread(
                     target=self._handle_conn, args=(cli,), daemon=True
@@ -1941,6 +2120,1242 @@ class StallProxy:
 
 
 # ---------------------------------------------------------------------------
+# WireRecorderProxy (Causal Capture + Incremental TLS 1.3 Record Extractor)
+# ---------------------------------------------------------------------------
+
+def _extract_tls_records(
+    buf: bytearray,
+    direction: str,
+    out: List[Tuple[str, int, int, bytes, int]],
+) -> bool:
+    """Extract complete TLS records from `buf` -> `(dir, ct, ver, payload, wire_len)`."""
+    while len(buf) >= 5:
+        ct = buf[0]
+        ver = struct.unpack(">H", buf[1:3])[0]
+        rec_len = struct.unpack(">H", buf[3:5])[0]
+        if ct not in (0x14, 0x15, 0x16, 0x17) or buf[1] != 0x03:
+            return False
+        if len(buf) < 5 + rec_len:
+            break
+        payload = bytes(buf[5 : 5 + rec_len])
+        wire_len = 5 + rec_len
+        del buf[:wire_len]
+        out.append((direction, ct, ver, payload, wire_len))
+    return True
+
+
+def _set_rst_linger(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    except OSError:
+        pass
+
+
+class WireRecorderProxy:
+    """Bidirectional TCP MITM proxy capturing causal chunks and TLS 1.3 records."""
+
+    def __init__(
+        self,
+        upstream_host: str,
+        upstream_port: int,
+        listen_host: str = "127.0.0.1",
+        listen_port: int = 0,
+        split_chunk_size: Optional[int] = None,
+        split_direction: str = "both",
+        c2s_delay_s: float = 0.0,
+        s2c_delay_s: float = 0.0,
+        on_c2s_chunk: Optional[Callable[[bytes, int], bytes]] = None,
+        on_s2c_chunk: Optional[Callable[[bytes, int], bytes]] = None,
+        rst_c2s_after_bytes: Optional[int] = None,
+        rst_s2c_after_bytes: Optional[int] = None,
+    ) -> None:
+        self.upstream_host = upstream_host
+        self.upstream_port = upstream_port
+        self.split_chunk_size = split_chunk_size
+        self.split_direction = split_direction
+        self.c2s_delay_s = c2s_delay_s
+        self.s2c_delay_s = s2c_delay_s
+        self.on_c2s_chunk = on_c2s_chunk
+        self.on_s2c_chunk = on_s2c_chunk
+        self.rst_c2s_after_bytes = rst_c2s_after_bytes
+        self.rst_s2c_after_bytes = rst_s2c_after_bytes
+
+        family = socket.AF_INET6 if ":" in listen_host else socket.AF_INET
+        self._listener = socket.socket(family, socket.SOCK_STREAM)
+        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._listener.bind((listen_host, listen_port))
+        self._listener.listen(128)
+        self._listener.setblocking(False)
+        self.listen_host = listen_host
+        self.port = int(self._listener.getsockname()[1])
+        self.listen_port = self.port
+
+        self._stop_event = threading.Event()
+        self._cond = threading.Condition()
+        self._next_conn_id = 0
+        self._records: List[Tuple[str, int, int, bytes, int]] = []
+        self._chunks: List[Tuple[int, str, float, bytes]] = []
+        self._c2s_by_conn: Dict[int, bytearray] = {}
+        self._s2c_by_conn: Dict[int, bytearray] = {}
+        self._active_pairs: List[Tuple[socket.socket, socket.socket]] = []
+        self._active_socks: List[socket.socket] = []
+        self.transient_accept_errors: int = 0
+        self._threads: List[threading.Thread] = []
+        self._accept_thread: Optional[threading.Thread] = None
+
+    @property
+    def addr(self) -> str:
+        if ":" in self.listen_host and not self.listen_host.startswith("["):
+            return f"[{self.listen_host}]:{self.port}"
+        return f"{self.listen_host}:{self.port}"
+
+    def start(self) -> "WireRecorderProxy":
+        self._accept_thread = threading.Thread(
+            target=self._accept_loop, name="uk-wire-recorder", daemon=True
+        )
+        self._accept_thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=2.0)
+        try:
+            self._listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._listener.close()
+        except OSError:
+            pass
+        with self._cond:
+            socks = list(self._active_socks)
+            threads = list(self._threads)
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for t in threads:
+            t.join(timeout=3.0)
+        for s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+        with self._cond:
+            self._active_pairs.clear()
+            self._active_socks.clear()
+            self._threads.clear()
+            self._cond.notify_all()
+
+    def __enter__(self) -> "WireRecorderProxy":
+        return self.start()
+
+    def __exit__(self, *args: object) -> None:
+        self.stop()
+
+    def mark(self) -> int:
+        with self._cond:
+            return len(self._records)
+
+    def records_since(
+        self, mark: int = 0
+    ) -> List[Tuple[str, int, int, bytes, int]]:
+        with self._cond:
+            return list(self._records[mark:])
+
+    def c2s_bytes(self, conn_id: Optional[int] = None) -> bytes:
+        with self._cond:
+            if conn_id is not None:
+                return bytes(self._c2s_by_conn.get(conn_id, b""))
+            return b"".join(bytes(self._c2s_by_conn[cid]) for cid in sorted(self._c2s_by_conn))
+
+    def s2c_bytes(self, conn_id: Optional[int] = None) -> bytes:
+        with self._cond:
+            if conn_id is not None:
+                return bytes(self._s2c_by_conn.get(conn_id, b""))
+            return b"".join(bytes(self._s2c_by_conn[cid]) for cid in sorted(self._s2c_by_conn))
+
+    def chunks(self) -> List[Tuple[int, str, float, bytes]]:
+        with self._cond:
+            return list(self._chunks)
+
+    def wait_for_records(
+        self,
+        predicate: Callable[[List[Tuple[str, int, int, bytes, int]]], bool],
+        timeout: float = 10.0,
+    ) -> List[Tuple[str, int, int, bytes, int]]:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                snap = list(self._records)
+                if predicate(snap):
+                    return snap
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"WireRecorderProxy timed out waiting for records (count={len(snap)})"
+                    )
+                self._cond.wait(timeout=min(0.1, rem))
+
+    def wait_for_bytes(
+        self, direction: str, min_bytes: int, timeout: float = 10.0
+    ) -> bytes:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                if direction == "c2s":
+                    data = b"".join(
+                        bytes(self._c2s_by_conn[cid]) for cid in sorted(self._c2s_by_conn)
+                    )
+                elif direction == "s2c":
+                    data = b"".join(
+                        bytes(self._s2c_by_conn[cid]) for cid in sorted(self._s2c_by_conn)
+                    )
+                else:
+                    raise ValueError(f"invalid direction: {direction!r}")
+                if len(data) >= min_bytes:
+                    return data
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"WireRecorderProxy timed out waiting for {min_bytes} {direction} bytes (got {len(data)})"
+                    )
+                self._cond.wait(timeout=min(0.1, rem))
+
+    def close_all(self, rst: bool = False) -> None:
+        with self._cond:
+            pairs = list(self._active_pairs)
+            self._active_pairs.clear()
+            for cli, up in pairs:
+                for s in (cli, up):
+                    if s in self._active_socks:
+                        self._active_socks.remove(s)
+            self._cond.notify_all()
+        for cli, up in pairs:
+            for s in (cli, up):
+                if rst:
+                    _set_rst_linger(s)
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def _accept_loop(self) -> None:
+        if self._stop_event.is_set():
+            return
+        sel = selectors.DefaultSelector()
+        try:
+            try:
+                sel.register(self._listener, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                return
+            while not self._stop_event.is_set():
+                try:
+                    events = sel.select(timeout=0.05)
+                except OSError as exc:
+                    if not self._stop_event.is_set() and exc.errno == errno.EINTR:
+                        continue
+                    break
+                except ValueError:
+                    break
+                if not events:
+                    continue
+                if self._stop_event.is_set():
+                    break
+                try:
+                    cli, _addr = self._listener.accept()
+                except OSError as exc:
+                    if self._stop_event.is_set():
+                        break
+                    if _is_transient_accept_error(exc):
+                        self.transient_accept_errors += 1
+                        _logger.debug("WireRecorderProxy transient accept error: %s", exc)
+                        continue
+                    break
+                t = threading.Thread(target=self._relay_conn, args=(cli,), daemon=True)
+                with self._cond:
+                    self._active_socks.append(cli)
+                    self._threads.append(t)
+                t.start()
+        finally:
+            sel.close()
+
+    def _forward_with_split(
+        self,
+        dst: socket.socket,
+        data: bytes,
+        direction: str,
+        delay_s: float,
+    ) -> None:
+        sz = self.split_chunk_size
+        should_split = sz is not None and sz > 0 and self.split_direction in (direction, "both")
+        if not should_split and delay_s <= 0:
+            dst.sendall(data)
+            return
+        step = sz if (should_split and sz is not None) else len(data)
+        for off in range(0, len(data), step):
+            if self._stop_event.is_set():
+                return
+            dst.sendall(data[off : off + step])
+            if delay_s > 0 and off + step < len(data):
+                self._stop_event.wait(delay_s)
+
+    def _relay_conn(self, cli: socket.socket) -> None:
+        up: Optional[socket.socket] = None
+        sel = selectors.DefaultSelector()
+        pair: Optional[Tuple[socket.socket, socket.socket]] = None
+        try:
+            if cli.family in (socket.AF_INET, socket.AF_INET6):
+                cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            up = _connect_socket(self.upstream_host, self.upstream_port, timeout=5.0)
+            with self._cond:
+                conn_id = self._next_conn_id
+                self._next_conn_id += 1
+                self._c2s_by_conn[conn_id] = bytearray()
+                self._s2c_by_conn[conn_id] = bytearray()
+                pair = (cli, up)
+                self._active_pairs.append(pair)
+                self._active_socks.append(up)
+                self._cond.notify_all()
+
+            cli.setblocking(False)
+            up.setblocking(False)
+            sel.register(cli, selectors.EVENT_READ, data="c2s")
+            sel.register(up, selectors.EVENT_READ, data="s2c")
+
+            c2s_tls_buf = bytearray()
+            s2c_tls_buf = bytearray()
+            c2s_tls_ok = True
+            s2c_tls_ok = True
+            total_c2s = 0
+            total_s2c = 0
+            c2s_eof = False
+            s2c_eof = False
+
+            while not self._stop_event.is_set() and not (c2s_eof and s2c_eof):
+                if not sel.get_map():
+                    break
+                events = sel.select(timeout=0.05)
+                for key, _mask in events:
+                    direction = key.data
+                    src = cli if direction == "c2s" else up
+                    dst = up if direction == "c2s" else cli
+                    try:
+                        chunk = src.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    except ConnectionResetError:
+                        _set_rst_linger(dst)
+                        return
+                    except OSError as exc:
+                        if exc.errno in (errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE):
+                            _set_rst_linger(dst)
+                            return
+                        chunk = b""
+
+                    if chunk == b"":
+                        try:
+                            sel.unregister(src)
+                        except KeyError:
+                            pass
+                        if direction == "c2s":
+                            c2s_eof = True
+                        else:
+                            s2c_eof = True
+                        try:
+                            dst.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                        continue
+
+                    if direction == "c2s":
+                        if self.on_c2s_chunk is not None:
+                            chunk = self.on_c2s_chunk(chunk, total_c2s)
+                        rst_limit = self.rst_c2s_after_bytes
+                        if rst_limit is not None and total_c2s + len(chunk) >= rst_limit:
+                            keep = max(0, rst_limit - total_c2s)
+                            part = chunk[:keep]
+                            if part:
+                                dst.setblocking(True)
+                                dst.sendall(part)
+                                dst.setblocking(False)
+                            _set_rst_linger(cli)
+                            _set_rst_linger(up)
+                            return
+                        total_c2s += len(chunk)
+                        delay_s = self.c2s_delay_s
+                    else:
+                        if self.on_s2c_chunk is not None:
+                            chunk = self.on_s2c_chunk(chunk, total_s2c)
+                        rst_limit = self.rst_s2c_after_bytes
+                        if rst_limit is not None and total_s2c + len(chunk) >= rst_limit:
+                            keep = max(0, rst_limit - total_s2c)
+                            part = chunk[:keep]
+                            if part:
+                                dst.setblocking(True)
+                                dst.sendall(part)
+                                dst.setblocking(False)
+                            _set_rst_linger(cli)
+                            _set_rst_linger(up)
+                            return
+                        total_s2c += len(chunk)
+                        delay_s = self.s2c_delay_s
+
+                    new_recs: List[Tuple[str, int, int, bytes, int]] = []
+                    if direction == "c2s":
+                        if c2s_tls_ok:
+                            c2s_tls_buf += chunk
+                            c2s_tls_ok = _extract_tls_records(c2s_tls_buf, "c2s", new_recs)
+                    else:
+                        if s2c_tls_ok:
+                            s2c_tls_buf += chunk
+                            s2c_tls_ok = _extract_tls_records(s2c_tls_buf, "s2c", new_recs)
+
+                    with self._cond:
+                        if direction == "c2s":
+                            self._c2s_by_conn[conn_id] += chunk
+                        else:
+                            self._s2c_by_conn[conn_id] += chunk
+                        self._chunks.append((conn_id, direction, time.monotonic(), chunk))
+                        if new_recs:
+                            self._records.extend(new_recs)
+                        self._cond.notify_all()
+
+                    dst.setblocking(True)
+                    try:
+                        self._forward_with_split(dst, chunk, direction, delay_s)
+                    except (BrokenPipeError, ConnectionResetError):
+                        _set_rst_linger(src)
+                        return
+                    finally:
+                        try:
+                            dst.setblocking(False)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        finally:
+            sel.close()
+            with self._cond:
+                if pair is not None and pair in self._active_pairs:
+                    self._active_pairs.remove(pair)
+                if cli in self._active_socks:
+                    self._active_socks.remove(cli)
+                if up is not None and up in self._active_socks:
+                    self._active_socks.remove(up)
+                self._cond.notify_all()
+            try:
+                cli.close()
+            except OSError:
+                pass
+            if up is not None:
+                try:
+                    up.close()
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# PROXY Protocol v1/v2 Parser & MockTcpProxyDecoyServer (TCP + UDS)
+# ---------------------------------------------------------------------------
+
+PROXY_V2_SIG = b"\x0d\x0a\x0d\x0a\x00\x0d\x0a\x51\x55\x49\x54\x0a"
+
+
+@dataclass(frozen=True)
+class ProxyHeaderInfo:
+    version: int
+    command: str
+    family: str
+    src_addr: Optional[str]
+    dst_addr: Optional[str]
+    src_port: Optional[int]
+    dst_port: Optional[int]
+    raw: bytes
+
+
+def _try_parse_proxy_header(
+    buf: bytes, xver: Union[int, str]
+) -> Tuple[str, Optional[ProxyHeaderInfo], int]:
+    if xver == 0 or xver is None:
+        return "none", None, 0
+    if xver == "auto":
+        if len(buf) == 0:
+            return "need_more", None, 0
+        if len(buf) < 12 and PROXY_V2_SIG.startswith(buf):
+            return "need_more", None, 0
+        if buf.startswith(PROXY_V2_SIG):
+            xver = 2
+        elif len(buf) < 6 and b"PROXY ".startswith(buf):
+            return "need_more", None, 0
+        elif buf.startswith(b"PROXY "):
+            xver = 1
+        else:
+            return "none", None, 0
+
+    if xver == 1:
+        crlf = buf.find(b"\r\n", 0, 108)
+        if crlf < 0:
+            if len(buf) >= 108 or (len(buf) >= 6 and not buf.startswith(b"PROXY ")):
+                return "invalid", None, 0
+            return "need_more", None, 0
+        raw_hdr = bytes(buf[: crlf + 2])
+        line = raw_hdr[:-2].decode("ascii", errors="replace")
+        parts = line.split(" ")
+        if len(parts) < 2 or parts[0] != "PROXY":
+            return "invalid", None, 0
+        proto = parts[1]
+        if proto == "UNKNOWN":
+            return (
+                "parsed",
+                ProxyHeaderInfo(1, "PROXY", "UNKNOWN", None, None, None, None, raw_hdr),
+                crlf + 2,
+            )
+        if proto in ("TCP4", "TCP6") and len(parts) == 6:
+            fam_af = socket.AF_INET if proto == "TCP4" else socket.AF_INET6
+            try:
+                socket.inet_pton(fam_af, parts[2])
+                socket.inet_pton(fam_af, parts[3])
+                sp = int(parts[4])
+                dp = int(parts[5])
+                if not (0 <= sp <= 65535 and 0 <= dp <= 65535):
+                    return "invalid", None, 0
+            except (OSError, ValueError):
+                return "invalid", None, 0
+            return (
+                "parsed",
+                ProxyHeaderInfo(1, "PROXY", proto, parts[2], parts[3], sp, dp, raw_hdr),
+                crlf + 2,
+            )
+        return "invalid", None, 0
+
+    if xver == 2:
+        if len(buf) < 16:
+            if len(buf) >= 12 and buf[:12] != PROXY_V2_SIG:
+                return "invalid", None, 0
+            return "need_more", None, 0
+        if buf[:12] != PROXY_V2_SIG:
+            return "invalid", None, 0
+        ver = buf[12] >> 4
+        cmd_val = buf[12] & 0x0F
+        fam_val = buf[13]
+        addr_len = struct.unpack(">H", buf[14:16])[0]
+        if ver != 2 or cmd_val not in (0, 1):
+            return "invalid", None, 0
+        if len(buf) < 16 + addr_len:
+            return "need_more", None, 0
+        raw_hdr = bytes(buf[: 16 + addr_len])
+        ab = raw_hdr[16:]
+        cmd = "PROXY" if cmd_val == 1 else "LOCAL"
+        if cmd_val == 0 or fam_val == 0x00:
+            return (
+                "parsed",
+                ProxyHeaderInfo(2, cmd, "UNSPEC", None, None, None, None, raw_hdr),
+                16 + addr_len,
+            )
+        if fam_val in (0x11, 0x12):
+            if addr_len < 12:
+                return "invalid", None, 0
+            src_a = socket.inet_ntop(socket.AF_INET, ab[0:4])
+            dst_a = socket.inet_ntop(socket.AF_INET, ab[4:8])
+            sp, dp = struct.unpack(">HH", ab[8:12])
+            return (
+                "parsed",
+                ProxyHeaderInfo(
+                    2, cmd, "TCP4" if fam_val == 0x11 else "UDP4", src_a, dst_a, sp, dp, raw_hdr
+                ),
+                16 + addr_len,
+            )
+        if fam_val in (0x21, 0x22):
+            if addr_len < 36:
+                return "invalid", None, 0
+            src_a = socket.inet_ntop(socket.AF_INET6, ab[0:16])
+            dst_a = socket.inet_ntop(socket.AF_INET6, ab[16:32])
+            sp, dp = struct.unpack(">HH", ab[32:36])
+            return (
+                "parsed",
+                ProxyHeaderInfo(
+                    2, cmd, "TCP6" if fam_val == 0x21 else "UDP6", src_a, dst_a, sp, dp, raw_hdr
+                ),
+                16 + addr_len,
+            )
+        if fam_val == 0x31:
+            if addr_len < 216:
+                return "invalid", None, 0
+            src_a = ab[0:108].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            dst_a = ab[108:216].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            return (
+                "parsed",
+                ProxyHeaderInfo(2, cmd, "UNIX", src_a, dst_a, None, None, raw_hdr),
+                16 + addr_len,
+            )
+        return "invalid", None, 0
+
+    raise ValueError(f"unsupported xver: {xver!r}")
+
+
+def _tls13_client_hello_probe_state(buf: bytes) -> str:
+    """Classify whether `buf` is a complete single-record TLS 1.3 ClientHello probe.
+
+    Returns:
+      - `"probe"`: exact single-record TLS 1.3 ClientHello (32-byte legacy_session_id,
+        `supported_versions` containing TLS 1.3 `0x0304`, `key_share`, and ALPN `"h2"`)
+        matching `uk-server`'s startup/background flight prober.
+      - `"need_more"`: non-empty valid prefix of such a ClientHello with fewer than
+        `5 + rec_len` bytes received so far.
+      - `"no"`: cannot be a complete single-record TLS 1.3 ClientHello.
+    """
+    n = len(buf)
+    if n == 0:
+        return "need_more"
+    if buf[0] != 0x16:
+        return "no"
+    if n >= 2 and buf[1] != 0x03:
+        return "no"
+    if n >= 3 and buf[2] not in (0x01, 0x03):
+        return "no"
+    if n < 5:
+        return "need_more"
+    rec_len = (buf[3] << 8) | buf[4]
+    if rec_len < 42 or rec_len > 16384:
+        return "no"
+    total_len = 5 + rec_len
+    if n > total_len:
+        return "no"
+    if n >= 6 and buf[5] != 0x01:
+        return "no"
+    if n >= 9:
+        hs_len = (buf[6] << 16) | (buf[7] << 8) | buf[8]
+        if hs_len + 4 != rec_len:
+            return "no"
+    if n >= 11 and (buf[9] != 0x03 or buf[10] != 0x03):
+        return "no"
+    if n >= 44 and buf[43] != 32:
+        return "no"
+    if n < total_len:
+        return "need_more"
+
+    pos = 44 + 32  # 5B rec hdr + 4B hs hdr + 2B legacy_ver + 32B random + 1B sid_len + 32B sid
+    end = total_len
+    if pos + 2 > end:
+        return "no"
+    cs_len = (buf[pos] << 8) | buf[pos + 1]
+    pos += 2
+    if cs_len < 2 or (cs_len & 1) != 0 or pos + cs_len > end:
+        return "no"
+    pos += cs_len
+
+    if pos + 1 > end:
+        return "no"
+    comp_len = buf[pos]
+    pos += 1
+    if comp_len < 1 or pos + comp_len > end:
+        return "no"
+    pos += comp_len
+
+    if pos + 2 > end:
+        return "no"
+    ext_total = (buf[pos] << 8) | buf[pos + 1]
+    pos += 2
+    if pos + ext_total != end:
+        return "no"
+
+    has_tls13_ver = False
+    has_key_share = False
+    has_h2_alpn = False
+    while pos < end:
+        if pos + 4 > end:
+            return "no"
+        ext_type = (buf[pos] << 8) | buf[pos + 1]
+        ext_len = (buf[pos + 2] << 8) | buf[pos + 3]
+        pos += 4
+        if pos + ext_len > end:
+            return "no"
+        ext_body = buf[pos : pos + ext_len]
+        pos += ext_len
+        if ext_type == 0x0010:  # ALPN (uk-server flight probes always advertise ["h2", "http/1.1"])
+            if ext_len >= 2:
+                alpn_list_len = (ext_body[0] << 8) | ext_body[1]
+                if 2 + alpn_list_len == ext_len:
+                    apos = 2
+                    while apos < ext_len:
+                        plen = ext_body[apos]
+                        apos += 1
+                        if plen == 0 or apos + plen > ext_len:
+                            return "no"
+                        if ext_body[apos : apos + plen] == b"h2":
+                            has_h2_alpn = True
+                        apos += plen
+        elif ext_type == 0x002B:  # supported_versions
+            if ext_len >= 3:
+                vlen = ext_body[0]
+                if vlen + 1 == ext_len and (vlen & 1) == 0:
+                    for off in range(1, ext_len, 2):
+                        if ext_body[off] == 0x03 and ext_body[off + 1] == 0x04:
+                            has_tls13_ver = True
+                            break
+        elif ext_type == 0x0033:  # key_share
+            if ext_len >= 2:
+                has_key_share = True
+
+    return "probe" if (has_tls13_ver and has_key_share and has_h2_alpn) else "no"
+
+
+class MockTcpProxyDecoyServer:
+    """TCP/UDS decoy server supporting PROXY v1/v2, hold_gate, RST injection, and slow streams."""
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        unix_path: Optional[Union[str, Path]] = None,
+        xver: Union[int, str] = 0,
+        hold_gate: Optional[threading.Event] = None,
+        hold_on_eof: bool = False,
+        rst_on_connect: bool = False,
+        rst_after_bytes: Optional[int] = None,
+        rst_after_reply_bytes: Optional[int] = None,
+        slow_response_chunks: Optional[Sequence[Tuple[bytes, float]]] = None,
+        response_bytes: Optional[bytes] = None,
+        response_handler: Optional[Callable[[bytes, Optional[ProxyHeaderInfo]], bytes]] = None,
+        echo: bool = False,
+        read_idle_before_reply_s: float = 0.05,
+        ignore_tls_flight_probes: Optional[bool] = None,
+        probe_classify_timeout_s: float = 0.25,
+    ) -> None:
+        self.host = host
+        self.unix_path = Path(unix_path) if unix_path is not None else None
+        self.xver = xver
+        if hold_gate is None:
+            gate = threading.Event()
+            gate.set()
+            self.hold_gate = gate
+        else:
+            self.hold_gate = hold_gate
+        self.hold_on_eof = hold_on_eof
+        self.rst_on_connect = rst_on_connect
+        self.rst_after_bytes = rst_after_bytes
+        self.rst_after_reply_bytes = rst_after_reply_bytes
+        self.slow_response_chunks = list(slow_response_chunks) if slow_response_chunks is not None else None
+        self.response_bytes = response_bytes
+        self.response_handler = response_handler
+        self.echo = echo
+        self.read_idle_before_reply_s = read_idle_before_reply_s
+        # Isolate server startup/background TLS 1.3 flight probes from active_conns
+        # and hold_gate by default whenever hold_gate is supplied (or explicitly opted in).
+        self.ignore_tls_flight_probes = (
+            (hold_gate is not None)
+            if ignore_tls_flight_probes is None
+            else bool(ignore_tls_flight_probes)
+        )
+        self.probe_classify_timeout_s = probe_classify_timeout_s
+
+        if self.unix_path is not None:
+            try:
+                if self.unix_path.exists():
+                    self.unix_path.unlink()
+            except OSError:
+                pass
+            self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._listener.bind(str(self.unix_path))
+            self.port = 0
+        else:
+            fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+            self._listener = socket.socket(fam, socket.SOCK_STREAM)
+            self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._listener.bind((host, port))
+            self.port = int(self._listener.getsockname()[1])
+        self._listener.listen(128)
+        self._listener.setblocking(False)
+
+        self._stop_event = threading.Event()
+        self.active_conns_cond = threading.Condition()
+        self.active_conns: int = 0
+        self.total_conns: int = 0
+        self.ignored_probe_conns: int = 0
+        self.transient_accept_errors: int = 0
+        self.received_proxy_headers: List[ProxyHeaderInfo] = []
+        self.received_payloads: List[bytes] = []
+        self.proxy_errors: List[str] = []
+        self.conn_events: List[Dict[str, Any]] = []
+
+        self._next_conn_id = 0
+        self._active_socks: List[socket.socket] = []
+        self._threads: List[threading.Thread] = []
+        self._accept_thread: Optional[threading.Thread] = None
+
+    @property
+    def addr(self) -> str:
+        if self.unix_path is not None:
+            return str(self.unix_path)
+        if ":" in self.host and not self.host.startswith("["):
+            return f"[{self.host}]:{self.port}"
+        return f"{self.host}:{self.port}"
+
+    def start(self) -> "MockTcpProxyDecoyServer":
+        self._accept_thread = threading.Thread(
+            target=self._accept_loop, name="uk-mock-tcp-decoy", daemon=True
+        )
+        self._accept_thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.hold_gate.set()
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=2.0)
+        try:
+            self._listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._listener.close()
+        except OSError:
+            pass
+        with self.active_conns_cond:
+            socks = list(self._active_socks)
+            threads = list(self._threads)
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for t in threads:
+            t.join(timeout=3.0)
+        for s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+        with self.active_conns_cond:
+            self._active_socks.clear()
+            self._threads.clear()
+            self.active_conns_cond.notify_all()
+        if self.unix_path is not None:
+            try:
+                self.unix_path.unlink()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "MockTcpProxyDecoyServer":
+        return self.start()
+
+    def __exit__(self, *args: object) -> None:
+        self.stop()
+
+    def wait_for_active_conns(self, target: int, timeout: float = 10.0) -> int:
+        deadline = time.monotonic() + timeout
+        with self.active_conns_cond:
+            while self.active_conns != target:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"MockTcpProxyDecoyServer active_conns={self.active_conns}, expected {target}"
+                    )
+                self.active_conns_cond.wait(timeout=min(0.1, rem))
+            return self.active_conns
+
+    def wait_for_payloads(self, min_count: int = 1, timeout: float = 10.0) -> List[bytes]:
+        deadline = time.monotonic() + timeout
+        with self.active_conns_cond:
+            while len(self.received_payloads) < min_count:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"MockTcpProxyDecoyServer payloads={len(self.received_payloads)} < {min_count}"
+                    )
+                self.active_conns_cond.wait(timeout=min(0.1, rem))
+            return list(self.received_payloads)
+
+    def wait_for_proxy_headers(
+        self, min_count: int = 1, timeout: float = 10.0
+    ) -> List[ProxyHeaderInfo]:
+        deadline = time.monotonic() + timeout
+        with self.active_conns_cond:
+            while len(self.received_proxy_headers) < min_count:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"MockTcpProxyDecoyServer proxy_headers={len(self.received_proxy_headers)} < {min_count}"
+                    )
+                self.active_conns_cond.wait(timeout=min(0.1, rem))
+            return list(self.received_proxy_headers)
+
+    def wait_for_conn_events(
+        self, min_count: int = 1, timeout: float = 10.0
+    ) -> List[Dict[str, Any]]:
+        deadline = time.monotonic() + timeout
+        with self.active_conns_cond:
+            while len(self.conn_events) < min_count:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"MockTcpProxyDecoyServer conn_events={len(self.conn_events)} < {min_count}"
+                    )
+                self.active_conns_cond.wait(timeout=min(0.1, rem))
+            return list(self.conn_events)
+
+    def wait_for_ignored_probes(self, min_count: int = 1, timeout: float = 10.0) -> int:
+        deadline = time.monotonic() + timeout
+        with self.active_conns_cond:
+            while self.ignored_probe_conns < min_count:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"MockTcpProxyDecoyServer ignored_probe_conns={self.ignored_probe_conns} < {min_count}"
+                    )
+                self.active_conns_cond.wait(timeout=min(0.1, rem))
+            return self.ignored_probe_conns
+
+    def _accept_loop(self) -> None:
+        if self._stop_event.is_set():
+            return
+        sel = selectors.DefaultSelector()
+        try:
+            try:
+                sel.register(self._listener, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                return
+            while not self._stop_event.is_set():
+                try:
+                    events = sel.select(timeout=0.05)
+                except OSError as exc:
+                    if not self._stop_event.is_set() and exc.errno == errno.EINTR:
+                        continue
+                    break
+                except ValueError:
+                    break
+                if not events:
+                    continue
+                if self._stop_event.is_set():
+                    break
+                try:
+                    conn, _addr = self._listener.accept()
+                except OSError as exc:
+                    if self._stop_event.is_set():
+                        break
+                    if _is_transient_accept_error(exc):
+                        self.transient_accept_errors += 1
+                        _logger.debug("MockTcpProxyDecoyServer transient accept error: %s", exc)
+                        continue
+                    break
+                if conn.family in (socket.AF_INET, socket.AF_INET6):
+                    try:
+                        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                t = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
+                with self.active_conns_cond:
+                    self._active_socks.append(conn)
+                    self._threads.append(t)
+                t.start()
+        finally:
+            sel.close()
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        t0 = time.monotonic()
+        close_kind = CloseKind.FIN
+        proxy_info: Optional[ProxyHeaderInfo] = None
+        proxy_info_recorded = False
+        payload = bytearray()
+        counted = not self.ignore_tls_flight_probes
+        conn_id = -1
+
+        def _mark_counted() -> None:
+            nonlocal counted, conn_id, proxy_info_recorded
+            if counted:
+                return
+            counted = True
+            with self.active_conns_cond:
+                conn_id = self._next_conn_id
+                self._next_conn_id += 1
+                self.active_conns += 1
+                self.total_conns += 1
+                if proxy_info is not None and not proxy_info_recorded:
+                    self.received_proxy_headers.append(proxy_info)
+                    proxy_info_recorded = True
+                self.active_conns_cond.notify_all()
+
+        if counted:
+            with self.active_conns_cond:
+                conn_id = self._next_conn_id
+                self._next_conn_id += 1
+                self.active_conns += 1
+                self.total_conns += 1
+                self.active_conns_cond.notify_all()
+
+        sel = selectors.DefaultSelector()
+        try:
+            if self.rst_on_connect:
+                _mark_counted()
+                _set_rst_linger(conn)
+                close_kind = CloseKind.RST
+                return
+
+            conn.setblocking(False)
+            sel.register(conn, selectors.EVENT_READ)
+            raw_buf = bytearray()
+            proxy_done = self.xver == 0
+            last_rx_at: Optional[float] = None
+            peer_eof = False
+            classify_deadline = t0 + self.probe_classify_timeout_s
+
+            while not self._stop_event.is_set():
+                if peer_eof:
+                    if self.hold_gate.wait(timeout=0.05):
+                        break
+                    continue
+                wait_s = 0.05
+                if not counted:
+                    rem_classify = classify_deadline - time.monotonic()
+                    if rem_classify <= 0:
+                        _mark_counted()
+                    else:
+                        wait_s = min(0.02, rem_classify)
+                events = sel.select(timeout=wait_s)
+                if events:
+                    try:
+                        chunk = conn.recv(65536)
+                    except BlockingIOError:
+                        chunk = None
+                    except ConnectionResetError:
+                        close_kind = CloseKind.RST
+                        return
+                    except OSError as exc:
+                        close_kind = (
+                            CloseKind.RST
+                            if exc.errno in (errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE)
+                            else CloseKind.FIN
+                        )
+                        return
+
+                    if chunk is not None:
+                        if chunk == b"":
+                            peer_eof = True
+                            try:
+                                sel.unregister(conn)
+                            except (KeyError, ValueError, OSError):
+                                pass
+                            if (
+                                self.xver == "auto"
+                                and proxy_info is None
+                                and not proxy_done
+                                and raw_buf
+                            ):
+                                payload += raw_buf
+                                raw_buf.clear()
+                                proxy_done = True
+                            if not counted:
+                                if payload and _tls13_client_hello_probe_state(bytes(payload)) == "probe":
+                                    with self.active_conns_cond:
+                                        self.ignored_probe_conns += 1
+                                        self.active_conns_cond.notify_all()
+                                    return
+                                _mark_counted()
+                            if (
+                                self.rst_after_bytes is not None
+                                and len(payload) >= self.rst_after_bytes
+                            ):
+                                _set_rst_linger(conn)
+                                close_kind = CloseKind.RST
+                                return
+                            if self.hold_gate.is_set():
+                                break
+                            if self.hold_on_eof:
+                                continue
+                            if payload:
+                                with self.active_conns_cond:
+                                    self.received_payloads.append(bytes(payload))
+                                    self.active_conns_cond.notify_all()
+                            return
+                        last_rx_at = time.monotonic()
+                        if not proxy_done:
+                            raw_buf += chunk
+                            status, info, consumed = _try_parse_proxy_header(
+                                bytes(raw_buf), self.xver
+                            )
+                            if status == "invalid":
+                                _mark_counted()
+                                with self.active_conns_cond:
+                                    self.proxy_errors.append(
+                                        f"invalid PROXY header: {bytes(raw_buf[:64])!r}"
+                                    )
+                                    self.active_conns_cond.notify_all()
+                                return
+                            if status in ("parsed", "none"):
+                                proxy_done = True
+                                if info is not None:
+                                    proxy_info = info
+                                    if counted:
+                                        with self.active_conns_cond:
+                                            self.received_proxy_headers.append(info)
+                                            proxy_info_recorded = True
+                                            self.active_conns_cond.notify_all()
+                                if consumed < len(raw_buf):
+                                    payload += raw_buf[consumed:]
+                                raw_buf.clear()
+                        else:
+                            payload += chunk
+
+                        if not counted and proxy_done and payload:
+                            probe_state = _tls13_client_hello_probe_state(bytes(payload))
+                            if probe_state == "probe":
+                                with self.active_conns_cond:
+                                    self.ignored_probe_conns += 1
+                                    self.active_conns_cond.notify_all()
+                                try:
+                                    conn.shutdown(socket.SHUT_WR)
+                                except OSError:
+                                    pass
+                                return
+                            if probe_state == "no":
+                                _mark_counted()
+
+                        if (
+                            self.rst_after_bytes is not None
+                            and len(payload) >= self.rst_after_bytes
+                        ):
+                            _mark_counted()
+                            _set_rst_linger(conn)
+                            close_kind = CloseKind.RST
+                            return
+
+                if counted and self.hold_gate.is_set():
+                    if peer_eof:
+                        break
+                    if (
+                        last_rx_at is not None
+                        and (time.monotonic() - last_rx_at) >= self.read_idle_before_reply_s
+                    ):
+                        break
+                    if self.slow_response_chunks is not None and len(payload) > 0:
+                        break
+
+            if (
+                not self._stop_event.is_set()
+                and self.xver == "auto"
+                and proxy_info is None
+                and not proxy_done
+                and raw_buf
+            ):
+                payload += raw_buf
+                raw_buf.clear()
+                proxy_done = True
+                if not counted:
+                    if _tls13_client_hello_probe_state(bytes(payload)) == "probe":
+                        with self.active_conns_cond:
+                            self.ignored_probe_conns += 1
+                            self.active_conns_cond.notify_all()
+                        try:
+                            conn.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                        return
+                    _mark_counted()
+                if (
+                    self.rst_after_bytes is not None
+                    and len(payload) >= self.rst_after_bytes
+                ):
+                    _mark_counted()
+                    _set_rst_linger(conn)
+                    close_kind = CloseKind.RST
+                    return
+
+            if not counted and not self._stop_event.is_set():
+                _mark_counted()
+
+            if payload:
+                with self.active_conns_cond:
+                    self.received_payloads.append(bytes(payload))
+                    self.active_conns_cond.notify_all()
+
+            if self._stop_event.is_set():
+                return
+
+            conn.setblocking(True)
+            conn.settimeout(5.0)
+            sent_reply_bytes = 0
+
+            if self.slow_response_chunks is not None:
+                for chunk_data, delay_s in self.slow_response_chunks:
+                    if self._stop_event.is_set():
+                        return
+                    to_send = chunk_data
+                    if self.rst_after_reply_bytes is not None:
+                        rem_cap = self.rst_after_reply_bytes - sent_reply_bytes
+                        if rem_cap <= 0:
+                            _set_rst_linger(conn)
+                            close_kind = CloseKind.RST
+                            return
+                        to_send = chunk_data[:rem_cap]
+                    if to_send:
+                        conn.sendall(to_send)
+                        sent_reply_bytes += len(to_send)
+                    if (
+                        self.rst_after_reply_bytes is not None
+                        and sent_reply_bytes >= self.rst_after_reply_bytes
+                    ):
+                        _set_rst_linger(conn)
+                        close_kind = CloseKind.RST
+                        return
+                    if delay_s > 0:
+                        self._stop_event.wait(delay_s)
+            else:
+                reply: bytes
+                if self.response_handler is not None:
+                    reply = self.response_handler(bytes(payload), proxy_info)
+                elif self.response_bytes is not None:
+                    reply = self.response_bytes
+                elif self.echo:
+                    reply = bytes(payload)
+                elif payload.startswith((b"GET ", b"HEAD ", b"POST ")):
+                    reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                else:
+                    reply = bytes(payload)
+
+                if self.rst_after_reply_bytes is not None:
+                    reply = reply[: self.rst_after_reply_bytes]
+                if reply:
+                    conn.sendall(reply)
+                if self.rst_after_reply_bytes is not None:
+                    _set_rst_linger(conn)
+                    close_kind = CloseKind.RST
+                    return
+
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        except (BrokenPipeError, ConnectionResetError):
+            close_kind = CloseKind.RST
+        except OSError:
+            pass
+        finally:
+            sel.close()
+            try:
+                conn.close()
+            except OSError:
+                pass
+            with self.active_conns_cond:
+                if conn in self._active_socks:
+                    self._active_socks.remove(conn)
+                if counted:
+                    self.active_conns -= 1
+                    self.conn_events.append(
+                        {
+                            "conn_id": conn_id,
+                            "close_kind": close_kind,
+                            "elapsed_s": time.monotonic() - t0,
+                            "payload_len": len(payload),
+                            "proxy_header": proxy_info,
+                        }
+                    )
+                self.active_conns_cond.notify_all()
+
+
+# ---------------------------------------------------------------------------
 # Self-Test (RFC 8439 §2.3.2 vector & prelude roundtrip)
 # ---------------------------------------------------------------------------
 
@@ -1977,3 +3392,295 @@ def self_test() -> None:
         assert all((b & 0x80) == hb for b in tail)
         _, dec_id, dec_ctr, _ = decode_prelude(mk, wire)
         assert dec_id == 7 and dec_ctr == MAX_COUNTER
+
+    # C3-E2E-01 regression: _tls13_client_hello_probe_state classification & MockTcpProxyDecoyServer isolation
+    tls13_ch = build_tls13_client_hello("localhost", alpn=(b"h2", b"http/1.1"))
+    assert _tls13_client_hello_probe_state(tls13_ch) == "probe"
+    for cut in (0, 1, 4, 5, 9, 44, len(tls13_ch) - 1):
+        assert _tls13_client_hello_probe_state(tls13_ch[:cut]) == "need_more", f"cut={cut}"
+    assert _tls13_client_hello_probe_state(tls13_ch + b"X") == "no"
+    assert _tls13_client_hello_probe_state(build_tls13_client_hello("localhost", alpn=ALPN_UK1)) == "no"
+    assert _tls13_client_hello_probe_state(build_tls12_client_hello("localhost")) == "no"
+    assert _tls13_client_hello_probe_state(build_oversized_client_hello(16385)) == "no"
+    assert _tls13_client_hello_probe_state(build_oversized_client_hello(16390)) == "no"
+    assert _tls13_client_hello_probe_state(b"GET /hold HTTP/1.1\r\nHost: x\r\n\r\n") == "no"
+    # t3_s03 truncated 24B prefix must NOT be mistaken for a complete TLS 1.3 flight probe
+    t3_prefix = b"\x16\x03\x01\x01\x00" + bytes(range(19))
+    assert _tls13_client_hello_probe_state(t3_prefix) == "no"
+
+    # C3-E2E-01 live isolation with hold_gate cleared: startup + mid-hold probes close immediately
+    # without blocking on gate or polluting active_conns / total_conns / payloads / conn_events.
+    gate = threading.Event()
+    with MockTcpProxyDecoyServer(hold_gate=gate, response_bytes=b"HELD_OK") as decoy:
+        assert decoy.ignore_tls_flight_probes is True
+        probe1 = MaskedTcpProbe.open_socket("127.0.0.1", decoy.port, timeout=2.0)
+        try:
+            t0 = time.monotonic()
+            probe1.sendall(tls13_ch)
+            r1 = read_until_close(probe1, timeout=1.5, start_time=t0)
+            assert r1.close_kind == CloseKind.FIN and r1.raw_received == b"", f"probe1={r1}"
+            assert r1.elapsed_s < 0.5, f"probe1 blocked on hold_gate: {r1.elapsed_s:.3f}s"
+        finally:
+            probe1.close()
+        assert decoy.wait_for_ignored_probes(1, timeout=2.0) == 1
+        assert decoy.active_conns == 0 and decoy.total_conns == 0
+        assert decoy.received_payloads == [] and decoy.conn_events == []
+
+        real_cli = MaskedTcpProbe.open_socket("127.0.0.1", decoy.port, timeout=2.0)
+        try:
+            real_cli.sendall(b"GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
+            decoy.wait_for_active_conns(1, timeout=2.0)
+
+            # Simulated 5s background flight probe while real fallback is held
+            probe2 = MaskedTcpProbe.open_socket("127.0.0.1", decoy.port, timeout=2.0)
+            try:
+                t1 = time.monotonic()
+                probe2.sendall(tls13_ch)
+                r2 = read_until_close(probe2, timeout=1.5, start_time=t1)
+                assert r2.close_kind == CloseKind.FIN and r2.raw_received == b""
+                assert r2.elapsed_s < 0.5
+            finally:
+                probe2.close()
+            assert decoy.wait_for_ignored_probes(2, timeout=2.0) == 2
+            assert decoy.active_conns == 1, f"background probe perturbed active_conns={decoy.active_conns}"
+
+            gate.set()
+            r_real = read_until_close(real_cli, timeout=2.0)
+            assert r_real.raw_received == b"HELD_OK", f"real={r_real}"
+        finally:
+            gate.set()
+            real_cli.close()
+        decoy.wait_for_active_conns(0, timeout=2.0)
+        assert decoy.total_conns == 1 and len(decoy.received_payloads) == 1 and len(decoy.conn_events) == 1
+
+    # C3-E2E-01 PROXY v2 two-write flight probe isolation vs real PROXY v2 HTTP fallback
+    gate_p2 = threading.Event()
+    p2_local_hdr = PROXY_V2_SIG + b"\x20\x00\x00\x00"  # v2 LOCAL UNSPEC len=0
+    p2_tcp4_hdr = (
+        PROXY_V2_SIG
+        + b"\x21\x11\x00\x0c"
+        + socket.inet_aton("127.0.0.1")
+        + socket.inet_aton("127.0.0.1")
+        + struct.pack(">HH", 43210, 443)
+    )
+    with MockTcpProxyDecoyServer(xver=2, hold_gate=gate_p2, response_bytes=b"P2_OK") as decoy_p2:
+        p2_probe = MaskedTcpProbe.open_socket("127.0.0.1", decoy_p2.port, timeout=2.0)
+        try:
+            p2_probe.sendall(p2_local_hdr)
+            time.sleep(0.01)
+            p2_probe.sendall(tls13_ch)
+            rp = read_until_close(p2_probe, timeout=1.5)
+            assert rp.close_kind == CloseKind.FIN and rp.raw_received == b""
+        finally:
+            p2_probe.close()
+        assert decoy_p2.wait_for_ignored_probes(1, timeout=2.0) == 1
+        assert decoy_p2.active_conns == 0 and decoy_p2.received_proxy_headers == []
+
+        p2_real = MaskedTcpProbe.open_socket("127.0.0.1", decoy_p2.port, timeout=2.0)
+        try:
+            p2_real.sendall(p2_tcp4_hdr + b"GET /p2 HTTP/1.1\r\nHost: x\r\n\r\n")
+            decoy_p2.wait_for_active_conns(1, timeout=2.0)
+            hdrs = decoy_p2.wait_for_proxy_headers(1, timeout=2.0)
+            assert len(hdrs) == 1 and hdrs[0].src_port == 43210
+            gate_p2.set()
+            assert read_until_close(p2_real, timeout=2.0).raw_received == b"P2_OK"
+        finally:
+            gate_p2.set()
+            p2_real.close()
+        decoy_p2.wait_for_active_conns(0, timeout=2.0)
+
+    # C3-E2E-01 backwards compatibility: non-hold_gate decoy still serves TLS 1.3 ClientHello
+    with MockTcpProxyDecoyServer(response_bytes=b"CH_FB_OK") as decoy_compat:
+        assert decoy_compat.ignore_tls_flight_probes is False
+        s_ch = MaskedTcpProbe.open_socket("127.0.0.1", decoy_compat.port, timeout=2.0)
+        try:
+            s_ch.sendall(tls13_ch)
+            assert read_until_close(s_ch, timeout=2.0).raw_received == b"CH_FB_OK"
+        finally:
+            s_ch.close()
+        decoy_compat.wait_for_active_conns(0, timeout=2.0)
+        assert decoy_compat.total_conns == 1 and decoy_compat.ignored_probe_conns == 0
+
+    # C3-E2E-01 t3_s03 truncated prefix with hold_gate IS counted and echoed
+    gate_t3 = threading.Event()
+    with MockTcpProxyDecoyServer(hold_gate=gate_t3, echo=True) as decoy_t3:
+        s_t3 = MaskedTcpProbe.open_socket("127.0.0.1", decoy_t3.port, timeout=2.0)
+        try:
+            s_t3.sendall(t3_prefix)
+            decoy_t3.wait_for_active_conns(1, timeout=2.0)
+            gate_t3.set()
+            assert read_until_close(s_t3, timeout=2.0).raw_received == t3_prefix
+        finally:
+            gate_t3.set()
+            s_t3.close()
+        decoy_t3.wait_for_active_conns(0, timeout=2.0)
+        assert decoy_t3.ignored_probe_conns == 0
+
+    # C3-E2E-03 regression: all 4 uk_wire non-blocking _accept_loop classes survive transient
+    # accept() OSErrors (ECONNABORTED / EAGAIN / EINTR) and exit cleanly on unrecoverable EBADF.
+    class _FaultInjectingListener:
+        def __init__(self, real_sock: socket.socket, errors: Sequence[OSError]) -> None:
+            self._real = real_sock
+            self._errors = list(errors)
+
+        def fileno(self) -> int:
+            return self._real.fileno()
+
+        def accept(self) -> Tuple[socket.socket, Any]:
+            if self._errors:
+                raise self._errors.pop(0)
+            return self._real.accept()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._real, name)
+
+    def _transient_burst() -> List[OSError]:
+        return [
+            ConnectionAbortedError(errno.ECONNABORTED, "aborted"),
+            BlockingIOError(errno.EAGAIN, "again"),
+            InterruptedError(errno.EINTR, "interrupted"),
+        ]
+
+    # 1) MockTcpProxyDecoyServer
+    decoy_f = MockTcpProxyDecoyServer(response_bytes=b"SURVIVED")
+    decoy_f._listener = _FaultInjectingListener(decoy_f._listener, _transient_burst())  # type: ignore[assignment]
+    with decoy_f:
+        s = MaskedTcpProbe.open_socket("127.0.0.1", decoy_f.port, timeout=2.0)
+        try:
+            s.sendall(b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert read_until_close(s, timeout=2.0).raw_received == b"SURVIVED"
+        finally:
+            s.close()
+        assert decoy_f.transient_accept_errors == 3
+        assert decoy_f._accept_thread is not None and decoy_f._accept_thread.is_alive()
+
+    # Unrecoverable EBADF exits _accept_loop cleanly instead of spinning
+    decoy_ebadf = MockTcpProxyDecoyServer(response_bytes=b"X")
+    decoy_ebadf._listener = _FaultInjectingListener(  # type: ignore[assignment]
+        decoy_ebadf._listener, [OSError(errno.EBADF, "bad fd")]
+    )
+    with decoy_ebadf:
+        s_bad = MaskedTcpProbe.open_socket("127.0.0.1", decoy_ebadf.port, timeout=2.0)
+        try:
+            assert decoy_ebadf._accept_thread is not None
+            decoy_ebadf._accept_thread.join(timeout=2.0)
+            assert not decoy_ebadf._accept_thread.is_alive()
+            assert decoy_ebadf.transient_accept_errors == 0
+        finally:
+            s_bad.close()
+
+    # 2) TransparentFirstSegmentProxy, 3) WireRecorderProxy, 4) StallProxy
+    with MockTcpProxyDecoyServer(echo=True) as up:
+        p_seg = TransparentFirstSegmentProxy("127.0.0.1", up.port)
+        p_seg._listener = _FaultInjectingListener(p_seg._listener, _transient_burst())  # type: ignore[assignment]
+        with p_seg:
+            s = MaskedTcpProbe.open_socket("127.0.0.1", p_seg.listen_port, timeout=2.0)
+            try:
+                s.sendall(b"SEG_OK")
+                assert read_until_close(s, timeout=2.0).raw_received == b"SEG_OK"
+            finally:
+                s.close()
+            assert p_seg.transient_accept_errors == 3
+            assert p_seg._accept_thread is not None and p_seg._accept_thread.is_alive()
+
+        p_rec = WireRecorderProxy("127.0.0.1", up.port)
+        p_rec._listener = _FaultInjectingListener(p_rec._listener, _transient_burst())  # type: ignore[assignment]
+        with p_rec:
+            s = MaskedTcpProbe.open_socket("127.0.0.1", p_rec.listen_port, timeout=2.0)
+            try:
+                s.sendall(b"REC_OK")
+                assert read_until_close(s, timeout=2.0).raw_received == b"REC_OK"
+            finally:
+                s.close()
+            assert p_rec.transient_accept_errors == 3
+            assert p_rec._accept_thread is not None and p_rec._accept_thread.is_alive()
+
+        p_stall = StallProxy("127.0.0.1", up.port, phase1_delay_s=0.0, hold_phase2=False)
+        p_stall._listener = _FaultInjectingListener(p_stall._listener, _transient_burst())  # type: ignore[assignment]
+        with p_stall:
+            s = MaskedTcpProbe.open_socket("127.0.0.1", p_stall.listen_port, timeout=2.0)
+            try:
+                s.sendall(b"STALL_OK")
+                assert read_until_close(s, timeout=2.0).raw_received == b"STALL_OK"
+            finally:
+                s.close()
+            assert p_stall.transient_accept_errors == 3
+            assert p_stall._accept_thread is not None and p_stall._accept_thread.is_alive()
+
+    # C4-E2E-01 regression: rapid start()/stop() and pre-register closed-FD _accept_loop
+    # must produce zero unhandled thread exceptions on WireRecorderProxy & MockTcpProxyDecoyServer.
+    thread_excs: List[Tuple[str, str, str]] = []
+    orig_excepthook = threading.excepthook
+
+    def _capture_thread_exc(args: Any) -> None:
+        thread_excs.append(
+            (
+                getattr(args.thread, "name", "?"),
+                getattr(args.exc_type, "__name__", str(args.exc_type)),
+                str(args.exc_value),
+            )
+        )
+
+    threading.excepthook = _capture_thread_exc
+    try:
+        for _ in range(30):
+            d_fast = MockTcpProxyDecoyServer(echo=True)
+            d_fast.start()
+            d_fast.stop()
+            p_fast = WireRecorderProxy("127.0.0.1", 1)
+            p_fast.start()
+            p_fast.stop()
+    finally:
+        threading.excepthook = orig_excepthook
+    assert not thread_excs, f"unhandled thread exceptions on rapid start/stop: {thread_excs}"
+
+    for pre_closed in (MockTcpProxyDecoyServer(echo=True), WireRecorderProxy("127.0.0.1", 1)):
+        pre_closed._listener.close()
+        pre_closed._accept_loop()  # Closed FD without _stop_event must exit cleanly
+        pre_closed._stop_event.set()
+        pre_closed._accept_loop()  # _stop_event set before sel.register must exit cleanly
+
+    # C4-E2E-03 regression: xver="auto" EOF with <6B "PROXY " or <12B v2-sig prefix must flush
+    # raw_buf to received_payloads even when counted=True and hold_gate is cleared.
+    gate_auto1 = threading.Event()
+    with MockTcpProxyDecoyServer(
+        xver="auto", hold_gate=gate_auto1, ignore_tls_flight_probes=False
+    ) as d_auto1:
+        for partial in (b"PRO", PROXY_V2_SIG[:8]):
+            sa = MaskedTcpProbe.open_socket("127.0.0.1", d_auto1.port, timeout=2.0)
+            try:
+                sa.sendall(partial)
+                sa.shutdown(socket.SHUT_WR)
+            finally:
+                sa.close()
+        evs1 = d_auto1.wait_for_conn_events(2, timeout=2.0)
+        assert d_auto1.received_payloads == [b"PRO", PROXY_V2_SIG[:8]], (
+            f"xver='auto' counted=True dropped partial EOF prefix: {d_auto1.received_payloads!r}"
+        )
+        assert [e["payload_len"] for e in evs1] == [3, 8], f"unexpected conn_events: {evs1}"
+
+    # Same regression via default ignore_tls_flight_probes=True after probe_classify_timeout_s flips counted=True
+    gate_auto2 = threading.Event()
+    with MockTcpProxyDecoyServer(
+        xver="auto",
+        hold_gate=gate_auto2,
+        ignore_tls_flight_probes=True,
+        probe_classify_timeout_s=0.05,
+    ) as d_auto2:
+        sa2 = MaskedTcpProbe.open_socket("127.0.0.1", d_auto2.port, timeout=2.0)
+        try:
+            d_auto2.wait_for_active_conns(1, timeout=2.0)
+            sa2.sendall(b"PRO")
+            sa2.shutdown(socket.SHUT_WR)
+        finally:
+            sa2.close()
+        evs2 = d_auto2.wait_for_conn_events(1, timeout=2.0)
+        assert d_auto2.received_payloads == [b"PRO"], (
+            f"xver='auto' post-classify-timeout dropped partial EOF prefix: {d_auto2.received_payloads!r}"
+        )
+        assert evs2[0]["payload_len"] == 3, f"unexpected conn_events: {evs2}"
+
+
+if __name__ == "__main__":
+    self_test()
+    print("uk_wire self_test ok")

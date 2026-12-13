@@ -3,4 +3,3 @@ target/
 corpus/
 artifacts/
 coverage/
-Cargo.lock

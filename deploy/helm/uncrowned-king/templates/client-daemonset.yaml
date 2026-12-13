@@ -1,31 +1,100 @@
-{{- if .Values.client.enabled }}
-{{- if not (has .Values.client.kind (list "DaemonSet" "Deployment")) }}
-{{- fail (printf "client.kind must be DaemonSet or Deployment, got %q" .Values.client.kind) }}
+{{- include "uncrowned-king.validate_chart_toggles" . }}
+{{- $clientEnabled := and (kindIs "map" .Values.client) .Values.client.enabled }}
+{{- if $clientEnabled }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.client.existingSecret "where" "client.existingSecret") }}
+{{- include "uncrowned-king.validate_optional_secret_name" (dict "value" .Values.client.existingCaSecret "where" "client.existingCaSecret") }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.client.config.observability_listen "where" "client.config.observability_listen") }}
+{{- if or (not (kindIs "string" .Values.client.kind)) (not (has .Values.client.kind (list "DaemonSet" "Deployment"))) }}
+{{- fail (printf "client.kind must be DaemonSet or Deployment, got %q" (toString .Values.client.kind)) }}
 {{- end }}
-{{- if not .Values.client.existingCaSecret }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.client.image.tag "where" "client.image.tag") }}
+{{- $clientImageTag := .Values.client.image.tag | default .Chart.AppVersion }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" .Values.client.image.repository "where" "client.image.repository") }}
+{{- include "uncrowned-king.validate_single_line_string" (dict "value" $clientImageTag "where" "client.image.tag") }}
+{{- include "uncrowned-king.validate_enum" (dict "value" .Values.client.image.pullPolicy "allowed" (list "Always" "IfNotPresent" "Never") "where" "client.image.pullPolicy") }}
+{{- $clientReplicas := 1 }}
+{{- if and (hasKey .Values.client "replicaCount") (not (kindIs "invalid" .Values.client.replicaCount)) }}
+{{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.client.replicaCount "where" "client.replicaCount") }}
+{{- $clientReplicas = int64 .Values.client.replicaCount }}
+{{- end }}
+{{- $clientShutdownSecs := 30 }}
+{{- if and (kindIs "map" .Values.client.config) (hasKey .Values.client.config "shutdown_timeout_seconds") (not (kindIs "invalid" .Values.client.config.shutdown_timeout_seconds)) }}
+{{- include "uncrowned-king.validate_non_negative_int" (dict "value" .Values.client.config.shutdown_timeout_seconds "where" "client.config.shutdown_timeout_seconds") }}
+{{- $clientShutdownSecs = int64 .Values.client.config.shutdown_timeout_seconds }}
+{{- if eq $clientShutdownSecs 0 }}
+{{- fail "Configuration error: client.config.shutdown_timeout_seconds must be >= 1 in Kubernetes deployments (0 requests unbounded drain, which Kubernetes terminationGracePeriodSeconds cannot honor)" }}
+{{- end }}
+{{- end }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.client.socks5.port "where" "client.socks5.port") }}
+{{- $clientSocksPort := int64 .Values.client.socks5.port }}
+{{- $hasHostPort := and (kindIs "map" .Values.client.socks5) (hasKey .Values.client.socks5 "hostPort") (not (kindIs "invalid" .Values.client.socks5.hostPort)) }}
+{{- $clientHostPort := 0 }}
+{{- if $hasHostPort }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.client.socks5.hostPort "where" "client.socks5.hostPort") }}
+{{- $clientHostPort = int64 .Values.client.socks5.hostPort }}
+{{- end }}
+{{- $obsEnabled := not (empty (trim (toString (.Values.client.config.observability_listen | default "")))) }}
+{{- $clientMetricsPort := 9091 }}
+{{- if $obsEnabled }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.client.metrics.port "where" "client.metrics.port") }}
+{{- $clientMetricsPort = int64 .Values.client.metrics.port }}
+{{- include "uncrowned-king.validate_observability_host" (dict "addr" .Values.client.config.observability_listen "where" "client.config.observability_listen") }}
+{{- include "uncrowned-king.validate_listen_port" (dict "addr" .Values.client.config.observability_listen "port" $clientMetricsPort "message" "client.config.observability_listen must use client.metrics.port") }}
+{{- if eq $clientMetricsPort $clientSocksPort }}
+{{- fail "client SOCKS and observability ports must differ" }}
+{{- end }}
+{{- end }}
+{{- $clientStealthEnabled := and (kindIs "map" .Values.client.config) (kindIs "map" .Values.client.config.stealth) (not (empty .Values.client.config.stealth)) }}
+{{- if and (not .Values.client.existingCaSecret) (not $clientStealthEnabled) }}
 {{- fail "Security error: client.existingCaSecret must be set to a Kubernetes Secret containing ca.crt" }}
 {{- end }}
-{{- $exposure := .Values.client.socks5.exposure | default "local" }}
-{{- if not (has $exposure (list "local" "cluster")) }}
-{{- fail (printf "client.socks5.exposure must be 'local' or 'cluster', got %q" $exposure) }}
+{{- if and .Values.client.requireStealth (not $clientStealthEnabled) }}
+{{- fail "Security error: client.requireStealth is true, but client.config.stealth is not configured" }}
 {{- end }}
-{{- if and .Values.client.socks5.hostPort (ne $exposure "cluster") }}
+{{- $exposure := "local" }}
+{{- if and (kindIs "map" .Values.client.socks5) (hasKey .Values.client.socks5 "exposure") (not (kindIs "invalid" .Values.client.socks5.exposure)) }}
+{{- $exposure = .Values.client.socks5.exposure }}
+{{- end }}
+{{- if or (not (kindIs "string" $exposure)) (not (has $exposure (list "local" "cluster"))) }}
+{{- fail (printf "client.socks5.exposure must be 'local' or 'cluster', got %q" (toString $exposure)) }}
+{{- end }}
+{{- if and $hasHostPort (ne $exposure "cluster") }}
 {{- fail "client.socks5.hostPort requires client.socks5.exposure=cluster" }}
 {{- end }}
-{{- if and .Values.client.service.enabled (ne $exposure "cluster") }}
+{{- if and (kindIs "map" .Values.client.service) .Values.client.service.enabled (ne $exposure "cluster") }}
 {{- fail "client.service.enabled requires client.socks5.exposure=cluster" }}
+{{- end }}
+{{- $readinessEnabled := true }}
+{{- if and (kindIs "map" .Values.client) (hasKey .Values.client "readinessProbe") (kindIs "map" .Values.client.readinessProbe) (hasKey .Values.client.readinessProbe "enabled") (not (kindIs "invalid" .Values.client.readinessProbe.enabled)) }}
+{{- if not (kindIs "bool" .Values.client.readinessProbe.enabled) }}
+{{- fail "client.readinessProbe.enabled must be a boolean (true or false)" }}
+{{- end }}
+{{- $readinessEnabled = .Values.client.readinessProbe.enabled }}
+{{- end }}
+{{- $keepHealth := false }}
+{{- if and (kindIs "map" .Values.client.config) (hasKey .Values.client.config "keep_health_session") (not (kindIs "invalid" .Values.client.config.keep_health_session)) }}
+{{- if not (kindIs "bool" .Values.client.config.keep_health_session) }}
+{{- fail "client.config.keep_health_session must be a boolean (true or false)" }}
+{{- end }}
+{{- $keepHealth = .Values.client.config.keep_health_session }}
+{{- end }}
+{{- if and (kindIs "map" .Values.client.service) .Values.client.service.enabled (not $keepHealth) }}
+{{- fail "Configuration error: client.config.keep_health_session must be true when client.service.enabled is true (/readyz requires active_sessions > 0; otherwise Service endpoints stay unready and return 503)" }}
+{{- end }}
+{{- if and $readinessEnabled (not $keepHealth) }}
+{{- fail "Configuration error: client.config.keep_health_session must be true when client.readinessProbe.enabled is true (/readyz requires active_sessions > 0; set client.readinessProbe.enabled=false only for lazy-dial DaemonSets without a Service)" }}
 {{- end }}
 {{- $listenHost := ternary "0.0.0.0" "127.0.0.1" (eq $exposure "cluster") }}
 apiVersion: apps/v1
 kind: {{ .Values.client.kind }}
 metadata:
-  name: {{ include "uncrowned-king.client.fullname" . }}
+  name: {{ include "uncrowned-king.client.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
     app.kubernetes.io/component: client
 spec:
   {{- if eq .Values.client.kind "Deployment" }}
-  replicas: {{ .Values.client.replicaCount | default 1 }}
+  replicas: {{ $clientReplicas }}
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -52,10 +121,12 @@ spec:
         {{- include "uncrowned-king.client.selectorLabels" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ add (.Values.client.config.shutdown_timeout_seconds | default 30) 10 }}
+      terminationGracePeriodSeconds: {{ add $clientShutdownSecs 10 }}
+      {{- if kindIs "map" .Values.global }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- end }}
       securityContext:
         runAsNonRoot: true
@@ -71,11 +142,32 @@ spec:
           args:
             - |
               set -eu
+              umask 077
               mkdir -p /etc/uncrowned-king
-              cat /staging/config/client.toml /staging/credentials/credentials.toml > /etc/uncrowned-king/client.toml
               case "${POD_IP}" in *:*) POD_HOST="[${POD_IP}]" ;; *) POD_HOST="${POD_IP}" ;; esac
-              sed -i "s/__POD_IP__/${POD_HOST}/g" /etc/uncrowned-king/client.toml
+              sed "s|^observability_listen = \"__POD_IP__:|observability_listen = \"${POD_HOST}:|" /staging/config/client.toml > /etc/uncrowned-king/client.toml
+              printf '\n' >> /etc/uncrowned-king/client.toml
+              cat /staging/credentials/credentials.toml >> /etc/uncrowned-king/client.toml
+              if [ -f /staging/config/stealth-public.toml ]; then
+                if [ ! -f /staging/credentials/stealth-credentials.toml ]; then
+                  echo "missing /staging/credentials/stealth-credentials.toml required for stealth mode" >&2
+                  exit 1
+                fi
+                printf '\n' >> /etc/uncrowned-king/client.toml
+                cat /staging/config/stealth-public.toml >> /etc/uncrowned-king/client.toml
+                printf '\n' >> /etc/uncrowned-king/client.toml
+                cat /staging/credentials/stealth-credentials.toml >> /etc/uncrowned-king/client.toml
+              fi
               chmod 0600 /etc/uncrowned-king/client.toml
+              {{- if .Values.client.existingCaSecret }}
+              if [ ! -f /staging/ca/ca.crt ]; then
+                echo "missing /staging/ca/ca.crt required by client.existingCaSecret" >&2
+                exit 1
+              fi
+              mkdir -p /etc/uncrowned-king/ca
+              cp /staging/ca/ca.crt /etc/uncrowned-king/ca/ca.crt
+              chmod 0600 /etc/uncrowned-king/ca/ca.crt
+              {{- end }}
           env:
             - name: POD_IP
               valueFrom:
@@ -103,21 +195,29 @@ spec:
             - name: credentials-source
               mountPath: /staging/credentials
               readOnly: true
+            {{- if .Values.client.existingCaSecret }}
+            - name: ca
+              mountPath: /staging/ca
+              readOnly: true
+            {{- end }}
             - name: runtime-config
               mountPath: /etc/uncrowned-king
       containers:
         - name: client
-          image: "{{ .Values.client.image.repository }}:{{ .Values.client.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.client.image.pullPolicy }}
+          image: {{ printf "%s:%s" .Values.client.image.repository $clientImageTag | quote }}
+          imagePullPolicy: {{ .Values.client.image.pullPolicy | quote }}
           command:
             - "uk-client"
             - "socks5"
             - "--config"
             - "/etc/uncrowned-king/client.toml"
             - "--listen"
-            - "{{ $listenHost }}:{{ .Values.client.socks5.port }}"
+            - "{{ $listenHost }}:{{ $clientSocksPort }}"
             {{- if eq $exposure "cluster" }}
             - "--allow-non-loopback"
+            {{- end }}
+            {{- if .Values.client.requireStealth }}
+            - "--require-stealth"
             {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -129,52 +229,54 @@ spec:
               drop: ["ALL"]
           ports:
             - name: socks5
-              containerPort: {{ .Values.client.socks5.port }}
-              {{- if .Values.client.socks5.hostPort }}
-              hostPort: {{ .Values.client.socks5.hostPort }}
+              containerPort: {{ $clientSocksPort }}
+              {{- if $hasHostPort }}
+              hostPort: {{ $clientHostPort }}
               {{- end }}
               protocol: TCP
+            {{- if $obsEnabled }}
             - name: metrics
-              containerPort: {{ .Values.client.metrics.port }}
+              containerPort: {{ $clientMetricsPort }}
               protocol: TCP
+            {{- end }}
+          {{- if $obsEnabled }}
           livenessProbe:
             httpGet:
               path: /healthz
               port: metrics
             initialDelaySeconds: 5
             periodSeconds: 10
+          {{- if $readinessEnabled }}
           readinessProbe:
             httpGet:
               path: /readyz
               port: metrics
             initialDelaySeconds: 2
             periodSeconds: 5
+          {{- end }}
+          {{- end }}
           resources:
             {{- toYaml .Values.client.resources | nindent 12 }}
           volumeMounts:
             - name: runtime-config
               mountPath: /etc/uncrowned-king
               readOnly: true
-            {{- if .Values.client.existingCaSecret }}
-            - name: ca
-              mountPath: /etc/uncrowned-king/ca
-              readOnly: true
-            {{- end }}
       volumes:
         - name: config-source
           configMap:
-            name: {{ include "uncrowned-king.client.fullname" . }}-config
+            name: {{ printf "%s-config" (include "uncrowned-king.client.fullname" .) | quote }}
         - name: credentials-source
           secret:
-            secretName: {{ .Values.client.existingSecret | default (printf "%s-credentials" (include "uncrowned-king.client.fullname" .)) }}
+            secretName: {{ .Values.client.existingSecret | default (printf "%s-credentials" (include "uncrowned-king.client.fullname" .)) | quote }}
             defaultMode: 0400
         - name: runtime-config
           emptyDir:
             medium: Memory
-            sizeLimit: 1Mi
+            sizeLimit: 8Mi
         {{- if .Values.client.existingCaSecret }}
         - name: ca
           secret:
-            secretName: {{ .Values.client.existingCaSecret }}
+            secretName: {{ .Values.client.existingCaSecret | quote }}
+            defaultMode: 0400
         {{- end }}
 {{- end }}

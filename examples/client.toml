@@ -1,12 +1,12 @@
 # Example UK client configuration.
 
-# Prefer the QUIC carrier, falling back to TLS/TCP on the same host:port.
-# A bare "host:port" or "tls://host:port" uses TLS/TCP; "quic://host:port"
-# uses QUIC. Endpoints are tried in order.
-server_addr = "quic://127.0.0.1:9443"
-server_addrs = ["tls://127.0.0.1:9443"]
+# Prefer TLS/TCP on port 443. A bare "host:port" or "tls://host:port" uses
+# TLS/TCP. Avoid mixing stealth TLS/TCP and unmasked QUIC for the same server host.
+server_addr = "127.0.0.1:443"
 server_name = "localhost"
-observability_listen = "127.0.0.1:9091"
+# Keep local observability disabled on desktop endpoints to avoid exposing a
+# local HTTP /metrics port to other local processes.
+# observability_listen = "127.0.0.1:9091"
 ca_cert_path = "server-cert.pem"
 key_id = "local-dev"
 secret = "replace-with-a-long-random-shared-secret"
@@ -20,13 +20,39 @@ max_pending_open_bytes = 65536
 max_socks_connections = 1024
 max_buffered_bytes_per_session = 16777216
 max_buffered_bytes_per_flow = 2097152
-# Connection pool: up to this many concurrent carrier sessions. New flows are
-# placed on the least-loaded carrier, so a bulk transfer that sheds/backpressures
-# on one carrier does not stall latency-sensitive flows on the others.
+# Connection pool: up to this many concurrent carrier sessions. Sessions are
+# created lazily on demand and rotate smoothly after a random lifetime
+# in [max/3, max] seconds (default 20–60 minutes).
 max_carrier_sessions = 4
+max_session_lifetime_seconds = 3600
+# keep_health_session = false
 
-# Transport masking for tls:// endpoints. Must match the server's [masking]
-# section: a mismatch fails closed as a handshake timeout on both sides.
-[masking]
-# enabled = true
-# prelude_policy = "fade"   # fade (default) | full8 | low7
+# Optional RFC 1929 username/password authentication for local SOCKS5 TCP
+# listeners (alternatively run `uk-client socks5 --unix-socket /path/to/uk.sock`).
+# [socks_auth]
+# username = "local-user"
+# password = "replace-with-a-random-local-password"
+
+# Optional stealth TLS 1.3 transport (replaces archived [masking]).
+# Supports mode = "own_cert", "pinned_self_signed", or "reality".
+# When [stealth] is enabled, ca_cert_path may be omitted (reality appends
+# ca_cert_path to webpki-roots; own_cert overrides webpki-roots when
+# ca_cert_path is set, or uses webpki-roots when omitted) and quic://
+# endpoints are forbidden. Run `uk-client --require-stealth ...` to forbid
+# accidental plaintext uk/1 startup, config-check, or SIGHUP reload.
+# In own_cert mode: if uk-server is verified and forwards a valid-CA/SNI pin-miss
+# probe to fallback_dest, uk-client executes spider_path + encrypted close_notify
+# (FallbackDetected, 0 UK bytes); invalid CA/SNI aborts with a fatal TLS Alert
+# (0 HTTP / 0 UK bytes); when uk-server is Unknown/Conflicted/expired or SNI is
+# unlisted, uk-server closes immediately with 0 bytes forwarded.
+# [stealth]
+# mode = "reality"
+# fingerprint = "chrome" # "chrome" (default) or "firefox"
+# server_public_key = "<64-hex output of uk-server keygen>"
+# short_id = "<16-hex short_id matching server credential>"
+# # Benign path fetched on valid-CA fallback in reality and own_cert modes (default "/"):
+# spider_path = "/"
+# # Mandatory and non-empty in BOTH pinned_self_signed and own_cert modes (forbidden in reality).
+# # TRUST BOUNDARY (own_cert): pin ONLY UK-dedicated leaf certificates (list multiple pins for
+# # zero-downtime rotation). NEVER add fallback_dest's certificate to pinned_cert_sha256.
+# # pinned_cert_sha256 = ["SHA256 Fingerprint=AA:BB:..."]

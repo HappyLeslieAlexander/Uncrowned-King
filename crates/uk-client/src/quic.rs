@@ -9,16 +9,14 @@
 use std::{future::Future, io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use quinn::{
-    ClientConfig as QuinnClientConfig, Endpoint, crypto::rustls::QuicClientConfig, default_runtime,
-};
+use quinn::{ClientConfig as QuinnClientConfig, Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::ClientConfig as RustlsClientConfig;
-use tokio::net::lookup_host;
 use uk_auth::EXPORTER_LABEL;
 use uk_proto::{
     ALPN_PROTOCOL, BoxedCarrierReader, BoxedCarrierWriter, BoxedDatagramChannel, DatagramChannel,
     DatagramSendOutcome,
 };
+use zeroize::Zeroizing;
 
 type QuicError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -61,16 +59,11 @@ pub struct QuicTransportOverrides {
     pub keep_alive: Option<Duration>,
     /// Maximum idle timeout before declaring path failure.
     pub max_idle: Duration,
-    /// When set, the endpoint socket is wrapped in the transport masking
-    /// layer under these per-credential keys and MTU discovery is capped for
-    /// the masking overhead.
-    pub mask_keys: Option<std::sync::Arc<uk_mask::MaskKeys>>,
 }
 
 impl Default for QuicTransportOverrides {
     fn default() -> Self {
         Self {
-            mask_keys: None,
             keep_alive: Some(DEFAULT_CLIENT_QUIC_KEEP_ALIVE),
             max_idle: DEFAULT_CLIENT_QUIC_MAX_IDLE,
         }
@@ -122,13 +115,13 @@ pub async fn connect(
     (
         BoxedCarrierReader,
         BoxedCarrierWriter,
-        [u8; 32],
+        Zeroizing<[u8; 32]>,
         BoxedDatagramChannel,
     ),
     QuicError,
 > {
     let quinn_client_config = client_config(rustls_config)?;
-    connect_with_client_config(quinn_client_config, endpoint, server_name, None, None).await
+    connect_with_client_config(quinn_client_config, endpoint, server_name, None).await
 }
 
 /// Connects to `endpoint` over QUIC with optional transport parameter overrides.
@@ -147,28 +140,17 @@ pub async fn connect_with_overrides(
     (
         BoxedCarrierReader,
         BoxedCarrierWriter,
-        [u8; 32],
+        Zeroizing<[u8; 32]>,
         BoxedDatagramChannel,
     ),
     QuicError,
 > {
-    let mask_keys = overrides.as_ref().and_then(|opts| opts.mask_keys.clone());
     match overrides {
         Some(opts) => {
-            let quinn_client_config = client_config_with_transport_masked(
-                rustls_config,
-                opts.keep_alive,
-                opts.max_idle,
-                mask_keys.is_some(),
-            )?;
-            connect_with_client_config(
-                quinn_client_config,
-                endpoint,
-                server_name,
-                attempt_budget,
-                mask_keys,
-            )
-            .await
+            let quinn_client_config =
+                client_config_with_transport(rustls_config, opts.keep_alive, opts.max_idle)?;
+            connect_with_client_config(quinn_client_config, endpoint, server_name, attempt_budget)
+                .await
         }
         None => {
             connect_with_client_config(
@@ -176,7 +158,6 @@ pub async fn connect_with_overrides(
                 endpoint,
                 server_name,
                 attempt_budget,
-                mask_keys,
             )
             .await
         }
@@ -204,6 +185,146 @@ fn per_address_attempt_timeout(budget: Option<Duration>, address_count: usize) -
     )
 }
 
+async fn timeout_at<F>(
+    deadline: Option<tokio::time::Instant>,
+    fut: F,
+) -> Result<F::Output, tokio::time::error::Elapsed>
+where
+    F: Future,
+{
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, fut).await,
+        None => Ok(fut.await),
+    }
+}
+
+fn map_resolve_error(endpoint: &str, timeout: Option<Duration>, err: &io::Error) -> QuicError {
+    let message = format!("failed to resolve QUIC endpoint {endpoint}: {err}");
+    if timeout.is_some() && err.kind() == io::ErrorKind::TimedOut {
+        io::Error::new(io::ErrorKind::TimedOut, message).into()
+    } else {
+        message.into()
+    }
+}
+
+fn remaining_budget_or_timeout(
+    endpoint: &str,
+    attempt_budget: Option<Duration>,
+    elapsed: Duration,
+) -> Result<Option<Duration>, QuicError> {
+    let remaining_budget = crate::session::remaining_budget_after_resolve(attempt_budget, elapsed);
+    if remaining_budget == Some(Duration::ZERO) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "DNS resolution for QUIC endpoint {endpoint} exhausted budget {:?}",
+                attempt_budget.unwrap_or_default()
+            ),
+        )
+        .into());
+    }
+    Ok(remaining_budget)
+}
+
+async fn handshake_with_deadline<Conn, E, Fut>(
+    addr: SocketAddr,
+    per_address_deadline: Option<Duration>,
+    addr_deadline: Option<tokio::time::Instant>,
+    connecting: Fut,
+) -> Result<Conn, QuicError>
+where
+    E: std::fmt::Display,
+    Fut: Future<Output = Result<Conn, E>>,
+{
+    if addr_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "QUIC handshake with {addr} exceeded per-address budget {:?}",
+                per_address_deadline.unwrap_or_default()
+            ),
+        )
+        .into());
+    }
+    match timeout_at(addr_deadline, connecting).await {
+        Ok(Ok(conn)) => Ok(conn),
+        Ok(Err(err)) => Err(format!("QUIC handshake with {addr} failed: {err}").into()),
+        Err(elapsed) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "QUIC handshake with {addr} exceeded per-address budget {:?} ({elapsed})",
+                per_address_deadline.unwrap_or_default()
+            ),
+        )
+        .into()),
+    }
+}
+
+/// Awaits the server-opened control stream under the shared per-address
+/// `addr_deadline`.
+///
+/// Explicitly checks `tokio::time::Instant::now() >= deadline` before creating
+/// or polling `accept_bi` because Tokio's `Timeout::poll` polls the inner
+/// future once before checking an already-elapsed timer.
+async fn accept_bi_with_deadline<Bi, E, F, Fut>(
+    addr: SocketAddr,
+    per_address_deadline: Option<Duration>,
+    addr_deadline: Option<tokio::time::Instant>,
+    accept_bi: F,
+) -> Result<Bi, QuicError>
+where
+    E: std::fmt::Display,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Bi, E>>,
+{
+    if addr_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "accepting QUIC control stream from {addr} exceeded budget {:?}",
+                per_address_deadline.unwrap_or_default()
+            ),
+        )
+        .into());
+    }
+    match timeout_at(addr_deadline, accept_bi()).await {
+        Ok(Ok(bi)) => Ok(bi),
+        Ok(Err(err)) => {
+            Err(format!("failed to accept QUIC control stream from {addr}: {err}").into())
+        }
+        Err(elapsed) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "accepting QUIC control stream from {addr} exceeded budget {:?} ({elapsed})",
+                per_address_deadline.unwrap_or_default()
+            ),
+        )
+        .into()),
+    }
+}
+
+async fn connect_addrs_with_budget_using<T, F, Fut>(
+    endpoint: &str,
+    addrs: &[SocketAddr],
+    per_address_deadline: Option<Duration>,
+    mut attempt_addr: F,
+) -> Result<T, QuicError>
+where
+    F: FnMut(SocketAddr, Option<tokio::time::Instant>) -> Fut,
+    Fut: Future<Output = Result<T, QuicError>>,
+{
+    let mut last_err = None;
+    for &addr in addrs {
+        let addr_deadline =
+            per_address_deadline.and_then(|budget| tokio::time::Instant::now().checked_add(budget));
+        match attempt_addr(addr, addr_deadline).await {
+            Ok(conn) => return Ok(conn),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| format!("failed to connect to QUIC endpoint {endpoint}").into()))
+}
+
 /// Connects to `endpoint` over QUIC with a custom Quinn client configuration.
 ///
 /// `attempt_budget` bounds the whole address loop and is split per address
@@ -213,107 +334,94 @@ pub async fn connect_with_client_config(
     endpoint: &str,
     server_name: &str,
     attempt_budget: Option<Duration>,
-    mask_keys: Option<std::sync::Arc<uk_mask::MaskKeys>>,
 ) -> Result<
     (
         BoxedCarrierReader,
         BoxedCarrierWriter,
-        [u8; 32],
+        Zeroizing<[u8; 32]>,
         BoxedDatagramChannel,
     ),
     QuicError,
 > {
-    let addrs = resolve(endpoint).await?;
-    let per_address_deadline = per_address_attempt_timeout(attempt_budget, addrs.len());
+    let resolve_started = tokio::time::Instant::now();
+    let addrs = resolve(endpoint, attempt_budget).await?;
+    let remaining_budget =
+        remaining_budget_or_timeout(endpoint, attempt_budget, resolve_started.elapsed())?;
+    let per_address_deadline = per_address_attempt_timeout(remaining_budget, addrs.len());
 
-    let mut last_err = None;
-    for addr in addrs {
-        let mut client_endpoint = match client_endpoint(unspecified_addr(addr), mask_keys.as_ref())
-        {
-            Ok(endpoint) => endpoint,
-            Err(err) => {
-                last_err =
-                    Some(format!("failed to bind local QUIC socket for {addr}: {err}").into());
-                continue;
-            }
-        };
-        client_endpoint.set_default_client_config(quinn_client_config.clone());
-        // `Duration::MAX` keeps the unbudgeted case effectively
-        // deadline-free while sharing one code path.
-        let deadline = per_address_deadline.unwrap_or(Duration::MAX);
+    connect_addrs_with_budget_using(
+        endpoint,
+        &addrs,
+        per_address_deadline,
+        |addr, addr_deadline| {
+            let quinn_client_config = quinn_client_config.clone();
+            async move {
+                let mut client_endpoint = Endpoint::client(unspecified_addr(addr))
+                    .map_err(|err| format!("failed to bind local QUIC socket for {addr}: {err}"))?;
+                client_endpoint.set_default_client_config(quinn_client_config);
 
-        let connection = match client_endpoint.connect(addr, server_name) {
-            Ok(connecting) => match tokio::time::timeout(deadline, connecting).await {
-                Ok(result) => match result {
-                    Ok(conn) => conn,
+                let connection = match client_endpoint.connect(addr, server_name) {
+                    Ok(connecting) => match handshake_with_deadline(
+                        addr,
+                        per_address_deadline,
+                        addr_deadline,
+                        connecting,
+                    )
+                    .await
+                    {
+                        Ok(conn) => conn,
+                        Err(err) => {
+                            client_endpoint.close(0u32.into(), b"");
+                            return Err(err);
+                        }
+                    },
                     Err(err) => {
                         client_endpoint.close(0u32.into(), b"");
-                        last_err = Some(format!("QUIC handshake with {addr} failed: {err}").into());
-                        continue;
+                        return Err(
+                            format!("failed to start QUIC connection to {addr}: {err}").into()
+                        );
                     }
-                },
-                Err(elapsed) => {
+                };
+
+                if let Err(err) = verify_alpn(&connection) {
+                    connection.close(0u32.into(), b"");
                     client_endpoint.close(0u32.into(), b"");
-                    last_err = Some(format!(
-                            "QUIC handshake with {addr} exceeded per-address budget {deadline:?} ({elapsed})"
-                        )
-                        .into());
-                    continue;
+                    return Err(err);
                 }
-            },
-            Err(err) => {
-                client_endpoint.close(0u32.into(), b"");
-                last_err = Some(format!("failed to start QUIC connection to {addr}: {err}").into());
-                continue;
-            }
-        };
+                let exporter = match exporter(&connection) {
+                    Ok(exp) => exp,
+                    Err(err) => {
+                        connection.close(0u32.into(), b"");
+                        client_endpoint.close(0u32.into(), b"");
+                        return Err(err);
+                    }
+                };
 
-        if let Err(err) = verify_alpn(&connection) {
-            connection.close(0u32.into(), b"");
-            client_endpoint.close(0u32.into(), b"");
-            last_err = Some(err);
-            continue;
-        }
-        let exporter = match exporter(&connection) {
-            Ok(exp) => exp,
-            Err(err) => {
-                connection.close(0u32.into(), b"");
-                client_endpoint.close(0u32.into(), b"");
-                last_err = Some(err);
-                continue;
+                let (send, recv) =
+                    match accept_bi_with_deadline(addr, per_address_deadline, addr_deadline, || {
+                        connection.accept_bi()
+                    })
+                    .await
+                    {
+                        Ok(bi) => bi,
+                        Err(err) => {
+                            connection.close(0u32.into(), b"");
+                            client_endpoint.close(0u32.into(), b"");
+                            return Err(err);
+                        }
+                    };
+                let datagrams = datagram_channel(&connection);
+                // Hold the connection open for the session lifetime by leaking it into the
+                // endpoint's driver; the send/recv halves keep the connection state alive,
+                // and the endpoint is kept alive by the spawned driver task.
+                keep_endpoint_alive(client_endpoint);
+                let reader: BoxedCarrierReader = Box::new(recv);
+                let writer: BoxedCarrierWriter = Box::new(send);
+                Ok((reader, writer, exporter, datagrams))
             }
-        };
-
-        let (send, recv) = match tokio::time::timeout(deadline, connection.accept_bi()).await {
-            Ok(Ok(bi)) => bi,
-            Ok(Err(err)) => {
-                connection.close(0u32.into(), b"");
-                client_endpoint.close(0u32.into(), b"");
-                last_err =
-                    Some(format!("failed to accept QUIC control stream from {addr}: {err}").into());
-                continue;
-            }
-            Err(elapsed) => {
-                connection.close(0u32.into(), b"");
-                client_endpoint.close(0u32.into(), b"");
-                last_err = Some(
-                    format!(
-                        "accepting QUIC control stream from {addr} exceeded budget {deadline:?} ({elapsed})"
-                    )
-                    .into(),
-                );
-                continue;
-            }
-        };
-        let datagrams = datagram_channel(&connection);
-        // Hold the connection open for the session lifetime by leaking it into the
-        // endpoint's driver; the send/recv halves keep the connection state alive,
-        // and the endpoint is kept alive by the spawned driver task.
-        keep_endpoint_alive(client_endpoint);
-        return Ok((Box::new(recv), Box::new(send), exporter, datagrams));
-    }
-
-    Err(last_err.unwrap_or_else(|| format!("failed to connect to QUIC endpoint {endpoint}").into()))
+        },
+    )
+    .await
 }
 
 /// Builds a transport config for the QUIC client with keep-alive, idle timeout,
@@ -353,70 +461,22 @@ pub fn client_config_with_transport(
     keep_alive: Option<Duration>,
     max_idle: Duration,
 ) -> Result<QuinnClientConfig, QuicError> {
-    client_config_with_transport_masked(rustls_config, keep_alive, max_idle, false)
-}
-
-/// Like [`client_config_with_transport`], with masking-aware MTU discovery.
-pub fn client_config_with_transport_masked(
-    rustls_config: RustlsClientConfig,
-    keep_alive: Option<Duration>,
-    max_idle: Duration,
-    masked: bool,
-) -> Result<QuinnClientConfig, QuicError> {
     let crypto = QuicClientConfig::try_from(rustls_config)
         .map_err(|err| format!("QUIC client crypto config rejected: {err}"))?;
     let mut config = QuinnClientConfig::new(Arc::new(crypto));
-    let mut transport = client_transport_config(keep_alive, max_idle)?;
-    if masked {
-        uk_mask::udp::apply_masked_mtu(&mut transport);
-    }
+    let transport = client_transport_config(keep_alive, max_idle)?;
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
 
-async fn resolve(endpoint: &str) -> Result<Vec<SocketAddr>, QuicError> {
-    let addrs: Vec<SocketAddr> = lookup_host(endpoint)
+async fn resolve(endpoint: &str, timeout: Option<Duration>) -> Result<Vec<SocketAddr>, QuicError> {
+    let addrs = crate::session::resolve_carrier_endpoint(endpoint, timeout)
         .await
-        .map_err(|err| format!("failed to resolve QUIC endpoint {endpoint}: {err}"))?
-        .collect();
+        .map_err(|err| map_resolve_error(endpoint, timeout, &err))?;
     if addrs.is_empty() {
         return Err(format!("QUIC endpoint {endpoint} resolved to no addresses").into());
     }
     Ok(addrs)
-}
-
-/// Builds the Quinn endpoint configuration for the client, reducing
-/// `max_udp_payload_size` by [`uk_mask::udp::UDP_SEGMENT_OVERHEAD`] when
-/// transport masking is enabled.
-fn client_endpoint_config(mask_enabled: bool) -> Result<quinn::EndpointConfig, QuicError> {
-    if mask_enabled {
-        uk_mask::udp::masked_endpoint_config()
-            .map_err(|err| format!("failed to build masked QUIC endpoint config: {err}").into())
-    } else {
-        Ok(quinn::EndpointConfig::default())
-    }
-}
-
-/// Binds the client's QUIC endpoint, optionally wrapping the socket in the
-/// transport masking layer under the credential's keys.
-fn client_endpoint(
-    addr: SocketAddr,
-    mask_keys: Option<&std::sync::Arc<uk_mask::MaskKeys>>,
-) -> Result<Endpoint, QuicError> {
-    let Some(keys) = mask_keys else {
-        return Endpoint::client(addr).map_err(QuicError::from);
-    };
-    let endpoint_config = client_endpoint_config(true)?;
-    let socket = std::net::UdpSocket::bind(addr)
-        .map_err(|err| format!("failed to bind local QUIC socket for {addr}: {err}"))?;
-    let runtime =
-        default_runtime().ok_or("no compatible async runtime found for the QUIC endpoint")?;
-    let wrapped = runtime
-        .wrap_udp_socket(socket)
-        .map_err(|err| format!("failed to wrap QUIC socket: {err}"))?;
-    let masked = uk_mask::udp::MaskedUdpSocket::new_client(wrapped, keys, &mut rand::rngs::OsRng);
-    Endpoint::new_with_abstract_socket(endpoint_config, None, masked, runtime)
-        .map_err(|err| format!("failed to create QUIC endpoint: {err}").into())
 }
 
 fn unspecified_addr(addr: SocketAddr) -> SocketAddr {
@@ -440,10 +500,10 @@ fn verify_alpn(connection: &quinn::Connection) -> Result<(), QuicError> {
     }
 }
 
-fn exporter(connection: &quinn::Connection) -> Result<[u8; 32], QuicError> {
-    let mut out = [0_u8; 32];
+fn exporter(connection: &quinn::Connection) -> Result<Zeroizing<[u8; 32]>, QuicError> {
+    let mut out = Zeroizing::new([0_u8; 32]);
     connection
-        .export_keying_material(&mut out, EXPORTER_LABEL, &[])
+        .export_keying_material(out.as_mut(), EXPORTER_LABEL, &[])
         .map_err(|err| format!("QUIC keying-material export failed: {err:?}"))?;
     Ok(out)
 }
@@ -543,45 +603,384 @@ mod tests {
         )));
     }
 
-    #[test]
-    fn endpoint_config_reduces_max_udp_payload_size_when_masked() {
-        let unmasked = client_endpoint_config(false).expect("unmasked endpoint config");
-        let masked = client_endpoint_config(true).expect("masked endpoint config");
-        let overhead = u64::try_from(uk_mask::udp::UDP_SEGMENT_OVERHEAD)
-            .expect("UDP masking overhead fits in u64");
-
-        assert_eq!(unmasked.get_max_udp_payload_size(), 1472);
-        assert_eq!(masked.get_max_udp_payload_size(), 1460);
+    #[tokio::test]
+    async fn c15_01_quic_resolve_uses_bounded_resolver_and_deducts_dns_budget() {
         assert_eq!(
-            masked.get_max_udp_payload_size() + overhead,
-            unmasked.get_max_udp_payload_size()
+            resolve("127.0.0.1:443", Some(Duration::from_secs(1)))
+                .await
+                .unwrap(),
+            vec!["127.0.0.1:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolve("[::1]:8443", None).await.unwrap(),
+            vec!["[::1]:8443".parse::<SocketAddr>().unwrap()]
+        );
+
+        let err = resolve("example.invalid:443", Some(Duration::ZERO))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed to resolve QUIC endpoint example.invalid:443"),
+            "unexpected QUIC resolve timeout error: {err}"
+        );
+
+        let remaining = crate::session::remaining_budget_after_resolve(
+            Some(Duration::from_secs(10)),
+            Duration::from_secs(4),
+        );
+        assert_eq!(
+            per_address_attempt_timeout(remaining, 2),
+            Some(Duration::from_secs(3))
+        );
+    }
+
+    fn assert_is_io_timed_out(err: &QuicError) {
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .unwrap_or_else(|| panic!("expected io::Error, got: {err}"));
+        assert_eq!(
+            io_err.kind(),
+            io::ErrorKind::TimedOut,
+            "expected io::ErrorKind::TimedOut, got: {io_err}"
         );
     }
 
     #[tokio::test]
-    async fn client_endpoint_configures_max_udp_payload_size_for_unmasked_and_masked() {
-        let loopback: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+    #[allow(clippy::too_many_lines)]
+    async fn c16_02_quic_timeout_errors_preserve_io_timed_out_and_messages() {
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
 
-        let unmasked = client_endpoint(loopback, None).expect("unmasked endpoint should bind");
-        assert!(unmasked.local_addr().is_ok());
+        // 1. DNS timeout with active budget yields io::ErrorKind::TimedOut and keeps message.
+        let resolve_err = resolve("example.invalid:443", Some(Duration::ZERO))
+            .await
+            .unwrap_err();
+        assert_is_io_timed_out(&resolve_err);
         assert!(
-            format!("{unmasked:?}").contains("max_udp_payload_size: 1472"),
-            "unmasked endpoint must keep default 1472 max_udp_payload_size"
+            resolve_err
+                .to_string()
+                .contains("failed to resolve QUIC endpoint example.invalid:443"),
+            "unexpected resolve timeout error: {resolve_err}"
         );
-        unmasked.close(0u32.into(), b"");
-        unmasked.wait_idle().await;
 
-        let keys = Arc::new(uk_mask::MaskKeys::derive(
-            b"quic-client-test",
-            b"0123456789abcdef0123456789abcdef",
-        ));
-        let masked = client_endpoint(loopback, Some(&keys)).expect("masked endpoint should bind");
-        assert!(masked.local_addr().is_ok());
-        assert!(
-            format!("{masked:?}").contains("max_udp_payload_size: 1460"),
-            "masked endpoint must reduce max_udp_payload_size by 12 to 1460"
+        // Unbudgeted or non-TimedOut resolve errors must NOT produce io::ErrorKind::TimedOut.
+        let unbudgeted_timeout = map_resolve_error(
+            "example.invalid:443",
+            None,
+            &io::Error::from(io::ErrorKind::TimedOut),
         );
-        masked.close(0u32.into(), b"");
-        masked.wait_idle().await;
+        assert!(unbudgeted_timeout.downcast_ref::<io::Error>().is_none());
+        let non_timeout = map_resolve_error(
+            "example.invalid:443",
+            Some(Duration::from_secs(1)),
+            &io::Error::from(io::ErrorKind::NotFound),
+        );
+        assert!(non_timeout.downcast_ref::<io::Error>().is_none());
+
+        // 2. Post-resolve exhausted budget yields io::ErrorKind::TimedOut.
+        let exhausted_err = remaining_budget_or_timeout(
+            "example.invalid:443",
+            Some(Duration::from_secs(2)),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_is_io_timed_out(&exhausted_err);
+        assert!(
+            exhausted_err
+                .to_string()
+                .contains("DNS resolution for QUIC endpoint example.invalid:443 exhausted budget"),
+            "unexpected exhausted budget error: {exhausted_err}"
+        );
+        assert_eq!(
+            remaining_budget_or_timeout(
+                "example.invalid:443",
+                Some(Duration::from_secs(2)),
+                Duration::from_secs(1),
+            )
+            .unwrap(),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            remaining_budget_or_timeout("example.invalid:443", None, Duration::from_secs(5))
+                .unwrap(),
+            None
+        );
+
+        // 3. Per-address handshake timeout yields io::ErrorKind::TimedOut; non-timeout does not.
+        let hs_timeout = handshake_with_deadline(
+            addr,
+            Some(Duration::from_millis(20)),
+            Some(tokio::time::Instant::now() + Duration::from_millis(20)),
+            std::future::pending::<Result<(), &str>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_is_io_timed_out(&hs_timeout);
+        assert!(
+            hs_timeout
+                .to_string()
+                .contains("exceeded per-address budget"),
+            "unexpected handshake timeout error: {hs_timeout}"
+        );
+        let hs_non_timeout = handshake_with_deadline(
+            addr,
+            Some(Duration::from_secs(5)),
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+            std::future::ready(Err::<(), &str>("tls alert")),
+        )
+        .await
+        .unwrap_err();
+        assert!(hs_non_timeout.downcast_ref::<io::Error>().is_none());
+
+        // 4. Per-address accept_bi timeout yields io::ErrorKind::TimedOut; non-timeout does not.
+        let accept_timeout = accept_bi_with_deadline(
+            addr,
+            Some(Duration::from_millis(20)),
+            Some(tokio::time::Instant::now() + Duration::from_millis(20)),
+            std::future::pending::<Result<(), &str>>,
+        )
+        .await
+        .unwrap_err();
+        assert_is_io_timed_out(&accept_timeout);
+        assert!(
+            accept_timeout.to_string().contains("exceeded budget"),
+            "unexpected accept_bi timeout error: {accept_timeout}"
+        );
+        let accept_non_timeout = accept_bi_with_deadline(
+            addr,
+            Some(Duration::from_secs(5)),
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+            || std::future::ready(Err::<(), &str>("connection lost")),
+        )
+        .await
+        .unwrap_err();
+        assert!(accept_non_timeout.downcast_ref::<io::Error>().is_none());
+
+        // 5. Unbudgeted helpers (`None` deadline) execute futures directly.
+        handshake_with_deadline(addr, None, None, std::future::ready(Ok::<(), &str>(())))
+            .await
+            .unwrap();
+        accept_bi_with_deadline(addr, None, None, || std::future::ready(Ok::<(), &str>(())))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn c16_03_shared_addr_deadline_bounds_accept_bi_to_remaining_budget() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+        // Part A: `accept_bi_with_deadline` enforces the remaining `addr_deadline`
+        // (40ms) rather than opening a fresh `per_address_deadline` (10s). A 5s
+        // control-stream delay would succeed under a fresh 10s budget, but must
+        // time out promptly against the remaining deadline.
+        let slow_accept_completed = Arc::new(AtomicBool::new(false));
+        let slow_accept_completed_ref = Arc::clone(&slow_accept_completed);
+        let remaining_deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+        let err = accept_bi_with_deadline(
+            addr,
+            Some(Duration::from_secs(10)),
+            Some(remaining_deadline),
+            move || async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                slow_accept_completed_ref.store(true, Ordering::SeqCst);
+                Ok::<(), &str>(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_is_io_timed_out(&err);
+        assert!(err.to_string().contains("accepting QUIC control stream"));
+        assert!(err.to_string().contains("exceeded budget 10s"));
+        assert!(!slow_accept_completed.load(Ordering::SeqCst));
+
+        // Part B: Two-stage per-address loop shares one `addr_deadline` across
+        // `connecting` and `accept_bi`. With a 600ms per-address budget, after
+        // `connecting` consumes 250ms, `accept_bi` waiting 500ms (< 600ms full
+        // budget, but > 350ms remaining) must NOT succeed and must fail with
+        // TimedOut instead of doubling to 2 * per_address_deadline.
+        let handshake_done = Arc::new(AtomicBool::new(false));
+        let accept_entered = Arc::new(AtomicBool::new(false));
+        let accept_done = Arc::new(AtomicBool::new(false));
+        let budget = Some(Duration::from_millis(600));
+        let err = connect_addrs_with_budget_using("shared.example:443", &[addr], budget, {
+            let handshake_done = Arc::clone(&handshake_done);
+            let accept_entered = Arc::clone(&accept_entered);
+            let accept_done = Arc::clone(&accept_done);
+            move |target, addr_deadline| {
+                let handshake_done = Arc::clone(&handshake_done);
+                let accept_entered = Arc::clone(&accept_entered);
+                let accept_done = Arc::clone(&accept_done);
+                async move {
+                    handshake_with_deadline(target, budget, addr_deadline, async {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        Ok::<(), &str>(())
+                    })
+                    .await?;
+                    handshake_done.store(true, Ordering::SeqCst);
+                    accept_bi_with_deadline(target, budget, addr_deadline, || async {
+                        accept_entered.store(true, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        accept_done.store(true, Ordering::SeqCst);
+                        Ok::<(), &str>(())
+                    })
+                    .await
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert_is_io_timed_out(&err);
+        assert!(handshake_done.load(Ordering::SeqCst));
+        assert!(accept_entered.load(Ordering::SeqCst));
+        assert!(
+            !accept_done.load(Ordering::SeqCst),
+            "accept_bi must not receive a fresh full budget after connecting consumed part of it"
+        );
+        assert!(
+            err.to_string().contains("accepting QUIC control stream")
+                && err.to_string().contains("exceeded budget"),
+            "unexpected shared-deadline error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn c16_03_pre_expired_addr_deadline_skips_accept_bi_and_fails_over_to_next_address() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let addr1: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+        // Part A: An already-expired deadline must short-circuit before calling
+        // or polling an immediately-ready `accept_bi` future (guarding against
+        // tokio `Timeout::poll` polling the inner future once before checking
+        // the expired timer).
+        let now = tokio::time::Instant::now();
+        let past = now.checked_sub(Duration::from_millis(1)).unwrap_or(now);
+        for expired in [now, past] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_ref = Arc::clone(&calls);
+            let err = accept_bi_with_deadline(
+                addr1,
+                Some(Duration::from_millis(50)),
+                Some(expired),
+                move || {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok::<(), &str>(()))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_is_io_timed_out(&err);
+            assert!(err.to_string().contains("accepting QUIC control stream"));
+            assert!(err.to_string().contains("exceeded budget"));
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "pre-expired deadline must never invoke or poll accept_bi"
+            );
+        }
+
+        // Part B: Multi-address failover — when address 1 finishes `connecting`
+        // and reaches `addr_deadline` before `accept_bi`, it skips `accept_bi`
+        // immediately (0 invocations), runs cleanup, and advances to address 2
+        // with a fresh per-address deadline.
+        let addr1_accept_calls = Arc::new(AtomicUsize::new(0));
+        let addr1_closed = Arc::new(AtomicBool::new(false));
+        let attempted = Arc::new(Mutex::new(Vec::<(SocketAddr, tokio::time::Instant)>::new()));
+        let budget = Some(Duration::from_millis(30));
+
+        let winner =
+            connect_addrs_with_budget_using("dual-stack.example:443", &[addr1, addr2], budget, {
+                let addr1_accept_calls = Arc::clone(&addr1_accept_calls);
+                let addr1_closed = Arc::clone(&addr1_closed);
+                let attempted = Arc::clone(&attempted);
+                move |target, addr_deadline| {
+                    let addr1_accept_calls = Arc::clone(&addr1_accept_calls);
+                    let addr1_closed = Arc::clone(&addr1_closed);
+                    let attempted = Arc::clone(&attempted);
+                    async move {
+                        let deadline = addr_deadline.expect("budgeted address must have deadline");
+                        attempted.lock().unwrap().push((target, deadline));
+                        handshake_with_deadline(
+                            target,
+                            budget,
+                            addr_deadline,
+                            std::future::ready(Ok::<(), &str>(())),
+                        )
+                        .await?;
+                        if target == addr1 {
+                            // Deterministically advance past `addr1`'s deadline before `accept_bi`.
+                            tokio::time::sleep_until(deadline).await;
+                            let res =
+                                accept_bi_with_deadline(target, budget, addr_deadline, || {
+                                    addr1_accept_calls.fetch_add(1, Ordering::SeqCst);
+                                    std::future::ready(Ok::<SocketAddr, &str>(target))
+                                })
+                                .await;
+                            if res.is_err() {
+                                addr1_closed.store(true, Ordering::SeqCst);
+                            }
+                            res
+                        } else {
+                            accept_bi_with_deadline(target, budget, addr_deadline, || {
+                                std::future::ready(Ok::<SocketAddr, &str>(target))
+                            })
+                            .await
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("second address must succeed after first address pre-expires before accept_bi");
+
+        assert_eq!(winner, addr2);
+        assert_eq!(addr1_accept_calls.load(Ordering::SeqCst), 0);
+        assert!(addr1_closed.load(Ordering::SeqCst));
+        {
+            let log = attempted.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[0].0, addr1);
+            assert_eq!(log[1].0, addr2);
+            assert!(
+                log[1].1 > log[0].1,
+                "second address must receive a fresh per-address deadline"
+            );
+        }
+
+        // Part C: Single-address pre-exhaustion surfaces TimedOut directly.
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        let single_err = connect_addrs_with_budget_using("single.example:443", &[addr1], budget, {
+            let single_calls = Arc::clone(&single_calls);
+            move |target, addr_deadline| {
+                let single_calls = Arc::clone(&single_calls);
+                async move {
+                    let deadline = addr_deadline.expect("budgeted address must have deadline");
+                    tokio::time::sleep_until(deadline).await;
+                    accept_bi_with_deadline(target, budget, addr_deadline, || {
+                        single_calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(Ok::<(), &str>(()))
+                    })
+                    .await
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_is_io_timed_out(&single_err);
+        assert_eq!(single_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            single_err
+                .to_string()
+                .contains("accepting QUIC control stream")
+                && single_err.to_string().contains("exceeded budget"),
+            "unexpected single-address pre-expired error: {single_err}"
+        );
     }
 }

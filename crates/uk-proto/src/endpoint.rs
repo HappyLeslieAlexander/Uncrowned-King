@@ -121,6 +121,17 @@ pub fn resolve_observability_bind(
     Ok(addrs)
 }
 
+/// Resolves a management listener without blocking a runtime worker. The
+/// checked addresses are the ones passed to bind; hostnames are not re-resolved.
+pub async fn resolve_startup_observability_bind(
+    value: String,
+) -> Result<Vec<SocketAddr>, Box<dyn Error + Send + Sync>> {
+    crate::local_file::startup_io(move || {
+        Ok(resolve_observability_bind("observability_listen", &value)?)
+    })
+    .await
+}
+
 /// Validates a `host:port` endpoint without resolving DNS.
 pub fn validate_host_port_endpoint(name: &'static str, value: &str) -> Result<(), EndpointError> {
     if let Ok(addr) = value.parse::<SocketAddr>() {
@@ -142,6 +153,11 @@ fn split_host_port(value: &str) -> Option<(&str, &str)> {
     if let Some(rest) = value.strip_prefix('[') {
         let end = rest.find(']')?;
         let host = &rest[..end];
+        // Bracketed host syntax is reserved for IPv6 literals (RFC 3986);
+        // reject non-IPv6 forms such as `[127.0.0.1]:9090` or `[example.com]:443`.
+        if !host.contains(':') || host.contains('[') {
+            return None;
+        }
         let port = rest[end + 1..].strip_prefix(':')?;
         Some((host, port))
     } else {
@@ -194,23 +210,41 @@ pub fn validate_observability_bind(
     value: &str,
 ) -> Result<BindExposure, EndpointError> {
     validate_host_port_endpoint(name, value)?;
+    // Parse concrete SocketAddr literals first so scoped IPv6 forms accepted by
+    // `SocketAddrV6::from_str` (such as `[::%0]:9090` or `[::ffff:0.0.0.0%0]:9090`)
+    // are checked directly instead of falling through `IpAddr::from_str`.
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return classify_observability_ip(name, addr.ip());
+    }
     let host = endpoint_host(value)
         .ok_or_else(|| EndpointError::new(name, EndpointErrorKind::InvalidHost))?;
-    let exposure = match host.parse::<IpAddr>() {
-        Ok(ip) => {
-            let ip = ip.to_canonical();
-            if ip.is_unspecified() {
-                return Err(EndpointError::new(name, EndpointErrorKind::WildcardBind));
-            }
-            if ip.is_loopback() {
-                BindExposure::Loopback
-            } else {
-                BindExposure::NonLoopback
-            }
-        }
-        _ => BindExposure::NonLoopback,
+    // Strip an optional IPv6 zone identifier (e.g. `::%lo0` or `::ffff:0.0.0.0%eth0`)
+    // before IP parsing so named-zone scoped wildcards are caught statically too.
+    let unzoned_host = if host.contains(':') {
+        host.split_once('%').map_or(host, |(addr, _)| addr)
+    } else {
+        host
+    };
+    let exposure = match unzoned_host.parse::<IpAddr>() {
+        Ok(ip) => classify_observability_ip(name, ip)?,
+        Err(_) => BindExposure::NonLoopback,
     };
     Ok(exposure)
+}
+
+fn classify_observability_ip(
+    name: &'static str,
+    ip: IpAddr,
+) -> Result<BindExposure, EndpointError> {
+    let ip = ip.to_canonical();
+    if ip.is_unspecified() {
+        return Err(EndpointError::new(name, EndpointErrorKind::WildcardBind));
+    }
+    if ip.is_loopback() {
+        Ok(BindExposure::Loopback)
+    } else {
+        Ok(BindExposure::NonLoopback)
+    }
 }
 
 /// Extracts the host part of a `host:port` endpoint previously accepted by
@@ -394,5 +428,63 @@ mod tests {
             ),
             Err(ObservabilityBindError::Resolve(_))
         ));
+    }
+
+    #[test]
+    fn observability_bind_rejects_scoped_ipv6_wildcards() {
+        for addr in [
+            "[::%0]:9090",
+            "[::ffff:0.0.0.0%0]:9090",
+            "[::%lo0]:9090",
+            "[::ffff:0.0.0.0%eth0]:9090",
+        ] {
+            assert_eq!(
+                validate_observability_bind("observability_listen", addr),
+                Err(EndpointError::new(
+                    "observability_listen",
+                    EndpointErrorKind::WildcardBind
+                )),
+                "scoped wildcard {addr} must be rejected statically"
+            );
+        }
+    }
+
+    #[test]
+    fn observability_bind_classifies_scoped_ipv6_loopback_and_link_local() {
+        assert_eq!(
+            validate_observability_bind("observability_listen", "[::1%0]:9090"),
+            Ok(BindExposure::Loopback)
+        );
+        assert_eq!(
+            validate_observability_bind("observability_listen", "[::1%lo0]:9090"),
+            Ok(BindExposure::Loopback)
+        );
+        assert_eq!(
+            validate_observability_bind("observability_listen", "[fe80::1%1]:9090"),
+            Ok(BindExposure::NonLoopback)
+        );
+        assert_eq!(
+            validate_observability_bind("observability_listen", "[fe80::1%eth0]:9090"),
+            Ok(BindExposure::NonLoopback)
+        );
+    }
+
+    #[test]
+    fn rejects_bracketed_non_ipv6_endpoints() {
+        for invalid in [
+            "[127.0.0.1]:9090",
+            "[0.0.0.0]:9090",
+            "[example.com]:443",
+            "[[::1]]:443",
+        ] {
+            assert!(
+                validate_host_port_endpoint("observability_listen", invalid).is_err(),
+                "bracketed non-IPv6 endpoint {invalid} must be rejected"
+            );
+            assert!(
+                validate_observability_bind("observability_listen", invalid).is_err(),
+                "bracketed non-IPv6 bind {invalid} must be rejected"
+            );
+        }
     }
 }

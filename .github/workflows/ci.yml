@@ -6,6 +6,9 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   test-matrix:
     name: Test (${{ matrix.os }} - ${{ matrix.toolchain }})
@@ -57,9 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1 (cargo-deny 0.20.2)
-        with:
-          command: check
+      - uses: ./.github/actions/audit-dependencies
 
   helm-validation:
     name: Helm Chart Validation
@@ -75,85 +76,62 @@ jobs:
         run: helm lint deploy/helm/uncrowned-king --values deploy/helm/uncrowned-king/ci-values.yaml --strict
 
       - name: Assert Placeholder Secret Fails Closed
+        shell: bash
         run: |
-          if helm template test deploy/helm/uncrowned-king \
-            --set server.existingTlsSecret=dummy 2>&1 | grep -q "placeholder or empty credential secret found"; then
-            echo "Helm correctly rejected placeholder server credentials"
-          else
-            echo "Helm failed to reject placeholder server credentials"
-            exit 1
-          fi
-          if helm template test deploy/helm/uncrowned-king \
+          assert_rejected() {
+            local expected="$1" diagnostic
+            shift
+            if diagnostic=$(helm template test deploy/helm/uncrowned-king "$@" 2>&1 >/dev/null); then
+              echo "::error::Helm accepted invalid values (expected: $expected)"
+              return 1
+            fi
+            if ! grep -Fq -- "$expected" <<< "$diagnostic"; then
+              echo "::error::Missing expected Helm diagnostic: $expected"
+              return 1
+            fi
+          }
+          assert_rejected "placeholder or empty credential secret found" --set server.existingTlsSecret=dummy
+          assert_rejected "placeholder or empty credential secret found in client.config.secret" \
             --set server.existingTlsSecret=my-tls \
-            --set 'server.credentials[0].id=server-id' \
+            --set 'server.credentials[0].key_id=server-id' \
             --set 'server.credentials[0].secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' \
             --set client.enabled=true \
-            --set client.existingCaSecret=my-ca 2>&1 | grep -q "placeholder or empty credential secret found in client.config.secret"; then
-            echo "Helm correctly rejected placeholder client credentials"
-          else
-            echo "Helm failed to reject placeholder client credentials"
-            exit 1
-          fi
+            --set client.existingCaSecret=my-ca
           # Case-insensitive placeholder prefixes must fail closed too.
-          if helm template test deploy/helm/uncrowned-king \
+          assert_rejected "placeholder or empty credential secret found" \
             --set server.existingTlsSecret=my-tls \
-            --set 'server.credentials[0].id=server-id' \
-            --set 'server.credentials[0].secret=CHANGEME-CHANGEME-CHANGEME-CHANGEME' 2>&1 | grep -q "placeholder or empty credential secret found"; then
-            echo "Helm correctly rejected uppercase placeholder credentials"
-          else
-            echo "Helm failed to reject uppercase placeholder credentials"
-            exit 1
-          fi
+            --set 'server.credentials[0].key_id=server-id' \
+            --set 'server.credentials[0].secret=CHANGEME-CHANGEME-CHANGEME-CHANGEME'
           # TOML-breaking characters must fail at render time, not CrashLoop.
-          if helm template test deploy/helm/uncrowned-king \
+          assert_rejected "characters outside" \
             --set server.existingTlsSecret=my-tls \
-            --set 'server.credentials[0].id=server-id' \
-            --set 'server.credentials[0].secret=abc"def-0123456789abcdef-0123456789abcdef-01234567' 2>&1 | grep -q "characters outside"; then
-            echo "Helm correctly rejected TOML-breaking secret characters"
-          else
-            echo "Helm failed to reject TOML-breaking secret characters"
-            exit 1
-          fi
+            --set 'server.credentials[0].key_id=server-id' \
+            --set 'server.credentials[0].secret=abc"def-0123456789abcdef-0123456789abcdef-01234567'
           # Whitespace-padded secrets must fail closed.
-          if helm template test deploy/helm/uncrowned-king \
+          assert_rejected "surrounded by whitespace" \
             --set server.existingTlsSecret=my-tls \
-            --set 'server.credentials[0].id=server-id' \
-            --set 'server.credentials[0].secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde ' 2>&1 | grep -q "surrounded by whitespace"; then
-            echo "Helm correctly rejected whitespace-padded secrets"
-          else
-            echo "Helm failed to reject whitespace-padded secrets"
-            exit 1
-          fi
+            --set 'server.credentials[0].key_id=server-id' \
+            --set 'server.credentials[0].secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde '
           # Server key_id/id must not be empty.
-          if helm template test deploy/helm/uncrowned-king \
+          assert_rejected "key_id (or id) is required and must not be empty" \
             --set server.existingTlsSecret=my-tls \
-            --set 'server.credentials[0].id=' \
-            --set 'server.credentials[0].secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' 2>&1 | grep -q "key_id (or id) is required and must not be empty"; then
-            echo "Helm correctly rejected empty server key_id"
-          else
-            echo "Helm failed to reject empty server key_id"
-            exit 1
-          fi
+            --set 'server.credentials[0].key_id=' \
+            --set 'server.credentials[0].secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
           # Client key_id must not be empty.
-          if helm template test deploy/helm/uncrowned-king \
+          assert_rejected "client.config.key_id is required and cannot be empty" \
             --set server.existingTlsSecret=my-tls \
-            --set 'server.credentials[0].id=server-id' \
+            --set 'server.credentials[0].key_id=server-id' \
             --set 'server.credentials[0].secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' \
             --set client.enabled=true \
             --set client.existingCaSecret=my-ca \
             --set client.config.key_id="" \
-            --set 'client.config.secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' 2>&1 | grep -q "client.config.key_id is required and cannot be empty"; then
-            echo "Helm correctly rejected empty client key_id"
-          else
-            echo "Helm failed to reject empty client key_id"
-            exit 1
-          fi
+            --set 'client.config.secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 
       - name: Helm Template Validation
         run: |
           helm template test-release deploy/helm/uncrowned-king \
             --set server.existingTlsSecret=my-tls-secret \
-            --set 'server.credentials[0].id=test-client' \
+            --set 'server.credentials[0].key_id=test-client' \
             --set 'server.credentials[0].secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' \
             --set client.enabled=true \
             --set client.existingCaSecret=my-ca-secret \
@@ -187,3 +165,23 @@ jobs:
       - name: Smoke Test (config-check + SOCKS request over Docker network)
         run: ./scripts/docker-smoke.sh
 
+  e2e-hardening:
+    name: E2E Hardening Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install Helm
+        uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build Binaries
+        run: cargo build --locked --bin uk-server --bin uk-client
+
+      - name: Run Opaque-Box E2E Hardening Suite
+        run: python3 scripts/e2e_hardening/run_e2e.py --tier all --bin-dir target/debug

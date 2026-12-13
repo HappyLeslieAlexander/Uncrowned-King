@@ -1,8 +1,41 @@
-{{- if .Values.server.enabled }}
+{{- include "uncrowned-king.validate_chart_toggles" . }}
+{{- $serverEnabled := and (kindIs "map" .Values.server) .Values.server.enabled }}
+{{- if $serverEnabled }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.config.quic_listen "where" "server.config.quic_listen") }}
+{{- include "uncrowned-king.validate_optional_single_line_string" (dict "value" .Values.server.config.observability_listen "where" "server.config.observability_listen") }}
+{{- $serverSvcType := "LoadBalancer" }}
+{{- if and (kindIs "map" .Values.server.service) (hasKey .Values.server.service "type") (not (kindIs "invalid" .Values.server.service.type)) }}
+{{- $serverSvcType = .Values.server.service.type }}
+{{- end }}
+{{- include "uncrowned-king.validate_enum" (dict "value" $serverSvcType "allowed" (list "ClusterIP" "NodePort" "LoadBalancer") "where" "server.service.type") }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.tls.port "where" "server.service.ports.tls.port") }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.tls.targetPort "where" "server.service.ports.tls.targetPort") }}
+{{- include "uncrowned-king.validate_enum" (dict "value" .Values.server.service.ports.tls.protocol "allowed" (list "TCP") "where" "server.service.ports.tls.protocol") }}
+{{- $serverStealthEnabled := and (kindIs "map" .Values.server.config) (kindIs "map" .Values.server.config.stealth) (not (empty .Values.server.config.stealth)) }}
+{{- $serverQuicSvcEnabled := and (not $serverStealthEnabled) (not (empty (trim (toString (.Values.server.config.quic_listen | default ""))))) }}
+{{- if $serverQuicSvcEnabled }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.quic.port "where" "server.service.ports.quic.port") }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.service.ports.quic.targetPort "where" "server.service.ports.quic.targetPort") }}
+{{- include "uncrowned-king.validate_enum" (dict "value" .Values.server.service.ports.quic.protocol "allowed" (list "UDP") "where" "server.service.ports.quic.protocol") }}
+{{- end }}
+{{- $serverObsEnabled := not (empty (trim (toString (.Values.server.config.observability_listen | default "")))) }}
+{{- $renderServerMetricsSvc := and $serverObsEnabled (or (and (kindIs "map" .Values.server.metricsService) .Values.server.metricsService.enabled) (and (kindIs "map" .Values.serviceMonitor) .Values.serviceMonitor.enabled)) }}
+{{- $metricsSvcPort := 9090 }}
+{{- $metricsSvcTargetPort := 9090 }}
+{{- if $renderServerMetricsSvc }}
+{{- if and (kindIs "map" .Values.server.metricsService) (hasKey .Values.server.metricsService "port") (not (kindIs "invalid" .Values.server.metricsService.port)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.metricsService.port "where" "server.metricsService.port") }}
+{{- $metricsSvcPort = int64 .Values.server.metricsService.port }}
+{{- end }}
+{{- if and (kindIs "map" .Values.server.metricsService) (hasKey .Values.server.metricsService "targetPort") (not (kindIs "invalid" .Values.server.metricsService.targetPort)) }}
+{{- include "uncrowned-king.validate_port" (dict "value" .Values.server.metricsService.targetPort "where" "server.metricsService.targetPort") }}
+{{- $metricsSvcTargetPort = int64 .Values.server.metricsService.targetPort }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "uncrowned-king.server.fullname" . }}
+  name: {{ include "uncrowned-king.server.fullname" . | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
     app.kubernetes.io/component: server
@@ -11,36 +44,40 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ .Values.server.service.type }}
+  type: {{ $serverSvcType | quote }}
   ports:
-    - port: {{ .Values.server.service.ports.tls.port }}
-      targetPort: {{ .Values.server.service.ports.tls.targetPort }}
-      protocol: {{ .Values.server.service.ports.tls.protocol }}
+    - port: {{ int64 .Values.server.service.ports.tls.port }}
+      targetPort: {{ int64 .Values.server.service.ports.tls.targetPort }}
+      protocol: {{ .Values.server.service.ports.tls.protocol | quote }}
       name: tls
-    - port: {{ .Values.server.service.ports.quic.port }}
-      targetPort: {{ .Values.server.service.ports.quic.targetPort }}
-      protocol: {{ .Values.server.service.ports.quic.protocol }}
+    {{- if $serverQuicSvcEnabled }}
+    - port: {{ int64 .Values.server.service.ports.quic.port }}
+      targetPort: {{ int64 .Values.server.service.ports.quic.targetPort }}
+      protocol: {{ .Values.server.service.ports.quic.protocol | quote }}
       name: quic
+    {{- end }}
   selector:
     {{- include "uncrowned-king.server.selectorLabels" . | nindent 4 }}
+{{- if $renderServerMetricsSvc }}
 ---
-{{- if .Values.server.metricsService.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "uncrowned-king.server.fullname" . }}-metrics
+  name: {{ printf "%s-metrics" (include "uncrowned-king.server.fullname" .) | quote }}
   labels:
     {{- include "uncrowned-king.labels" . | nindent 4 }}
     app.kubernetes.io/component: server
+  {{- if kindIs "map" .Values.server.metricsService }}
   {{- with .Values.server.metricsService.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- end }}
 spec:
   type: ClusterIP
   ports:
-    - port: {{ .Values.server.metricsService.port }}
-      targetPort: {{ .Values.server.metricsService.targetPort | default 9090 }}
+    - port: {{ $metricsSvcPort }}
+      targetPort: {{ $metricsSvcTargetPort }}
       protocol: TCP
       name: metrics
   selector:
