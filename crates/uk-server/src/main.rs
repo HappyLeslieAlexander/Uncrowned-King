@@ -1630,6 +1630,10 @@ short_id = 0x1122334455667788
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("blocking config loader thread must enter closure before timing out");
         let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        eprintln!(
+            "DIAG timeout-test elapsed={elapsed:?} keep_running={keep_running} captured_len={} captured={captured:?}",
+            captured.len()
+        );
         assert!(
             captured.contains("server.config.reload_load_timeout"),
             "expected reload_load_timeout log, got: {captured}"
