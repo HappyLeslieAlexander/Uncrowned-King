@@ -775,7 +775,7 @@ VODOlcdwgEkE3j5MxS0brpI9
                 .expect("probed fallback profile");
         assert!(profile.cipher_suite.is_some());
         assert!(profile.key_share_group.is_some());
-        assert!(!profile.flight_record_lens.is_empty());
+        assert_ne!(profile.flight_record_lens, [] as [usize; 0]);
         assert!(profile.total_flight_bytes >= 512);
         assert!(
             !profile.post_handshake_record_lens.is_empty(),
@@ -2459,9 +2459,9 @@ VODOlcdwgEkE3j5MxS0brpI9
 
         let c4: std::net::SocketAddr = "198.51.100.7:54321".parse().unwrap();
         let s4: std::net::SocketAddr = "[::ffff:203.0.113.9]:443".parse().unwrap();
-        assert!(
-            encode_proxy_protocol_header(ProxyProtocolVersion::Disabled, Some(c4), Some(s4))
-                .is_empty()
+        assert_eq!(
+            encode_proxy_protocol_header(ProxyProtocolVersion::Disabled, Some(c4), Some(s4)),
+            [] as [u8; 0]
         );
         assert_eq!(
             encode_proxy_protocol_header(ProxyProtocolVersion::V1, Some(c4), Some(s4)),
@@ -3270,7 +3270,7 @@ VODOlcdwgEkE3j5MxS0brpI9
             probe_fallback_profile(&addr2.to_string(), "mock.test", Duration::from_millis(550))
                 .await
                 .expect("clamped probe must return Some(profile) instead of timing out to None");
-        assert!(profile2.post_handshake_nst_lens.is_empty());
+        assert_eq!(profile2.post_handshake_nst_lens, [] as [usize; 0]);
         assert!(profile2.cipher_suite.is_some());
         srv2.abort();
     }
@@ -3984,7 +3984,7 @@ VODOlcdwgEkE3j5MxS0brpI9
             frames.push((ftype, flags, sid, payload));
             bytes = &bytes[9 + len..];
         }
-        assert!(bytes.is_empty());
+        assert_eq!(bytes, [] as [u8; 0]);
         frames
     }
 
@@ -7406,7 +7406,7 @@ VODOlcdwgEkE3j5MxS0brpI9
                 .expect("mss-split initial NST probe");
         srv.await.expect("srv join");
         assert_eq!(profile.initial_flight_nst_lens, vec![192]);
-        assert!(profile.post_handshake_nst_lens.is_empty());
+        assert_eq!(profile.post_handshake_nst_lens, [] as [usize; 0]);
     }
 
     fn test_der_ext(oid_body: &[u8], critical: bool, value_der: &[u8]) -> Vec<u8> {
@@ -11701,7 +11701,7 @@ VODOlcdwgEkE3j5MxS0brpI9
                 .expect("oversized target_record_lens falls back cleanly");
             let mut dec = record::RecordCipher::from_secret(suite, secret.clone()).unwrap();
             let recs = decrypt_all_wire_records(&wire, &mut dec);
-            assert!(!recs.is_empty());
+            assert_ne!(recs, [] as [(u8, Vec<u8>); 0]);
             let mut reassembled = Vec::new();
             for (ct, pt) in recs {
                 assert_eq!(ct, record::CT_HANDSHAKE);
@@ -12129,6 +12129,22 @@ VODOlcdwgEkE3j5MxS0brpI9
     // Review-6 Security Hardening Regression Tests (R6-07, R6-10, Stage-2 DeadlineWriter)
     // -------------------------------------------------------------------------
 
+    // `AtomicUsize::try_update` was stabilized in Rust 1.90 and
+    // `fetch_update` deprecated thereafter; keep the mock usable on
+    // the MSRV (1.85) toolchain where only `fetch_update` exists.
+    fn write_budget_fetch_update<F>(
+        budget: &std::sync::atomic::AtomicUsize,
+        f: F,
+    ) -> Result<usize, ()>
+    where
+        F: FnMut(usize) -> Option<usize>,
+    {
+        use std::sync::atomic::Ordering;
+        #[allow(deprecated)]
+        let result = budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, f);
+        result.map_err(|_| ())
+    }
+
     /// Controllable mock stream whose `poll_write` and `poll_flush` can be
     /// gated independently to `Poll::Pending` with an atomic byte-write budget
     /// (`usize::MAX` = unlimited when allowed) and monotonic `watch` counters
@@ -12172,19 +12188,17 @@ VODOlcdwgEkE3j5MxS0brpI9
                 return Poll::Pending;
             }
             let mut n = 0_usize;
-            let _ = self
-                .write_budget
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |budget| {
-                    if budget == 0 {
-                        None
-                    } else if budget == usize::MAX {
-                        n = buf.len();
-                        Some(usize::MAX)
-                    } else {
-                        n = buf.len().min(budget);
-                        Some(budget - n)
-                    }
-                });
+            let _ = write_budget_fetch_update(&self.write_budget, |budget| {
+                if budget == 0 {
+                    None
+                } else if budget == usize::MAX {
+                    n = buf.len();
+                    Some(usize::MAX)
+                } else {
+                    n = buf.len().min(budget);
+                    Some(budget - n)
+                }
+            });
             if n == 0 {
                 *self.write_waker.lock().expect("write waker lock") = Some(cx.waker().clone());
                 let next = *self.write_parked_tx.borrow() + 1;
@@ -13976,7 +13990,7 @@ VODOlcdwgEkE3j5MxS0brpI9
                 "Stage 2 collect_profile_until must succeed within independent stage2_deadline",
             );
         assert!(profile.cipher_suite.is_some());
-        assert!(!profile.flight_record_lens.is_empty());
+        assert_ne!(profile.flight_record_lens, [] as [usize; 0]);
         assert!(profile.connect_rtt_median.is_some());
         assert!(profile.ch_sh_rtt_median.is_some());
         assert_eq!(profile.ch_sh_rtt_samples.len(), 2);
@@ -14922,7 +14936,7 @@ VODOlcdwgEkE3j5MxS0brpI9
         .expect("pre-resolved TCP target must succeed without DNS");
         srv.await.expect("srv join");
         assert!(profile.cipher_suite.is_some());
-        assert!(!profile.flight_record_lens.is_empty());
+        assert_ne!(profile.flight_record_lens, [] as [usize; 0]);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -15273,7 +15287,7 @@ VODOlcdwgEkE3j5MxS0brpI9
             assert_eq!(encoded.len(), expected_prefix.len() + len);
             let (decoded, rest) =
                 reality_cert::read_der_tlv(&encoded, 0x04).expect("read_der_tlv roundtrip");
-            assert!(rest.is_empty());
+            assert_eq!(rest, [] as [u8; 0]);
             assert_eq!(decoded.len(), len);
             assert_eq!(decoded, body.as_slice());
         }
@@ -17003,7 +17017,7 @@ VODOlcdwgEkE3j5MxS0brpI9
         assert_eq!(parsed.expected_cert_verify_algorithm, 0x0403);
         assert_eq!(parsed.subject_public_key_info, vec![0x30]);
         assert_eq!(parsed.algorithm, 0x0403);
-        assert!(parsed.signature.is_empty());
+        assert_eq!(parsed.signature, [] as [u8; 0]);
         assert_eq!(parsed.raw_cred, min_valid[..10]);
 
         for bad_len in 0..min_valid.len() {

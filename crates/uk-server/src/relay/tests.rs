@@ -6753,7 +6753,7 @@ async fn c2_rust_01_forward_tcp_data_resource_limit_respects_sending_error_and_a
         drop(carrier);
         let mut wire = Vec::new();
         reader.read_to_end(&mut wire).await.unwrap();
-        assert!(wire.is_empty());
+        assert_eq!(wire, [] as [u8; 0]);
     }
 }
 
@@ -9301,17 +9301,11 @@ async fn m_sr_01_half_close_timeout_and_target_eof_emit_single_tcp_close_normal(
     // expiry does not remain permanently stranded in `InFlight`/`Ignored`.
     {
         use std::future::Future;
-        use std::task::{Wake, Waker};
+        use std::task::Waker;
         use tokio::io::{AsyncRead, ReadBuf};
 
         use super::context::TargetReadEofCloseClaim;
         use super::tasks::relay_target_to_client_io;
-
-        struct NoopWake;
-
-        impl Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
 
         struct ImmediateEofReader;
 
@@ -9354,8 +9348,8 @@ async fn m_sr_01_half_close_timeout_and_target_eof_emit_single_tcp_close_normal(
             false,
         ));
 
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
         assert!(
             eof_fut.as_mut().poll(&mut cx).is_pending(),
             "EOF close write must park on held carrier lock"

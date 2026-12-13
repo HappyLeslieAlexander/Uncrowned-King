@@ -1572,7 +1572,7 @@ async fn stealth_wire_capture_verifies_grease_alpn_flight_padding_and_client_spe
     time::timeout(Duration::from_secs(5), proxy_task).await??;
 
     let events = wire_log.lock().unwrap().clone();
-    assert!(!events.is_empty());
+    assert_ne!(events, [] as [(Direction, Vec<u8>); 0]);
 
     // Flatten C2S and S2C streams and also verify no raw "uk/1" bytes appear anywhere.
     let mut c2s_all = Vec::new();
@@ -3388,7 +3388,7 @@ async fn stealth_pre_auth_partial_client_hello_cancels_promptly_on_shutdown_with
             ),
         "server must close pre-auth socket with 0 bytes, got {read_res:?}"
     );
-    assert!(eof_buf.is_empty());
+    assert_eq!(eof_buf, [] as [u8; 0]);
     assert_eq!(
         fallback_conns.load(Ordering::Acquire),
         0,
@@ -3880,7 +3880,7 @@ async fn stealth_own_cert_fallback_wait_for_data_emits_only_valid_h2_spider_zero
         {
             let mut startup = fb.received_app_streams.lock().unwrap();
             assert_eq!(startup.len(), 1);
-            assert!(startup[0].1.is_empty());
+            assert_eq!(startup[0].1, [] as [u8; 0]);
             startup.clear();
         }
 
@@ -3969,7 +3969,7 @@ async fn stealth_own_cert_fallback_wait_for_data_emits_only_valid_h2_spider_zero
     {
         let mut startup_h1 = fb_h1.received_app_streams.lock().unwrap();
         assert_eq!(startup_h1.len(), 1);
-        assert!(startup_h1[0].1.is_empty());
+        assert_eq!(startup_h1[0].1, [] as [u8; 0]);
         startup_h1.clear();
     }
 
@@ -4259,7 +4259,7 @@ async fn stealth_own_cert_invalid_ca_or_wrong_sni_aborts_with_zero_http_and_zero
         let obs = localhost_srv.observations.lock().unwrap();
         assert_eq!(obs.len(), 1);
         assert!(!obs[0].0);
-        assert!(obs[0].1.is_empty());
+        assert_eq!(obs[0].1, [] as [u8; 0]);
         assert!(obs[0].2.is_some());
     }
     localhost_srv.stop().await;
@@ -4937,7 +4937,7 @@ async fn stealth_own_cert_startup_unknown_forwards_zero_bytes() -> Result<(), Te
         http_probe.read_to_end(&mut http_buf),
     )
     .await?;
-    assert!(http_buf.is_empty());
+    assert_eq!(http_buf, [] as [u8; 0]);
 
     let metrics_after = scrape_http_endpoint(obs_addr, "/metrics").await?;
     assert!(
@@ -5057,7 +5057,7 @@ async fn stealth_own_cert_blocks_unlisted_missing_sni_and_ttl_expiry_zero_forwar
     s1.write_all(&unlisted.wire_record).await?;
     let mut b1 = Vec::new();
     let _ = time::timeout(Duration::from_secs(2), s1.read_to_end(&mut b1)).await?;
-    assert!(b1.is_empty());
+    assert_eq!(b1, [] as [u8; 0]);
 
     // 2. Missing SNI
     let no_sni = build_client_hello(&mut rng, FingerprintProfile::Chrome, "", None, true)?;
@@ -5065,7 +5065,7 @@ async fn stealth_own_cert_blocks_unlisted_missing_sni_and_ttl_expiry_zero_forwar
     s2.write_all(&no_sni.wire_record).await?;
     let mut b2 = Vec::new();
     let _ = time::timeout(Duration::from_secs(2), s2.read_to_end(&mut b2)).await?;
-    assert!(b2.is_empty());
+    assert_eq!(b2, [] as [u8; 0]);
 
     // 3. Truncated prefix + EOF
     let mut s3 = TcpStream::connect(srv_addr).await?;
@@ -5073,7 +5073,7 @@ async fn stealth_own_cert_blocks_unlisted_missing_sni_and_ttl_expiry_zero_forwar
     s3.shutdown().await?;
     let mut b3 = Vec::new();
     let _ = time::timeout(Duration::from_secs(2), s3.read_to_end(&mut b3)).await?;
-    assert!(b3.is_empty());
+    assert_eq!(b3, [] as [u8; 0]);
 
     // 4. Plaintext non-TLS HTTP
     let mut s4 = TcpStream::connect(srv_addr).await?;
@@ -5082,7 +5082,7 @@ async fn stealth_own_cert_blocks_unlisted_missing_sni_and_ttl_expiry_zero_forwar
     s4.shutdown().await?;
     let mut b4 = Vec::new();
     let _ = time::timeout(Duration::from_secs(2), s4.read_to_end(&mut b4)).await?;
-    assert!(b4.is_empty());
+    assert_eq!(b4, [] as [u8; 0]);
 
     let metrics_sni = scrape_http_endpoint(obs_addr, "/metrics").await?;
     assert_eq!(

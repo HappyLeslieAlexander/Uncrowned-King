@@ -720,7 +720,7 @@ mod tests {
         let mut seen_labels = std::collections::HashSet::new();
         for (expected_idx, phase) in EndpointFailurePhase::ALL.iter().enumerate() {
             assert_eq!(phase.index(), expected_idx);
-            assert!(!phase.label().is_empty());
+            assert_ne!(phase.label(), "");
             assert!(seen_labels.insert(phase.label()));
         }
         assert!(seen_labels.contains("fallback_detected"));

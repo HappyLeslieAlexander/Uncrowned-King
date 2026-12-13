@@ -1549,7 +1549,7 @@ secret = "0123456789abcdef0123456789abcdef"
         let localhost = resolve_socks_listen("localhost:1080")
             .await
             .expect("localhost must resolve via startup_io");
-        assert!(!localhost.is_empty());
+        assert_ne!(localhost, [] as [std::net::SocketAddr; 0]);
         assert!(localhost.iter().all(|addr| addr.port() == 1080));
     }
 

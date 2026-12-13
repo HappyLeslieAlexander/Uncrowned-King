@@ -4972,7 +4972,7 @@ mod settings_write_tests {
                 ),
             "expected clean EOF or RST with 0 bytes, got {read_res:?}"
         );
-        assert!(buf.is_empty());
+        assert_eq!(buf, [] as [u8; 0]);
         assert_eq!(pre_admission.active(), 0);
         assert_eq!(fallback_conns.load(Ordering::Acquire), 0);
         let rendered = metrics.render();
@@ -8286,7 +8286,7 @@ lZiPavn80Q3P2tX4SwUM5d7HkQ4H/OZuAV2axTGK/dF9/F9AaE+IlsDX6kRMWh9R
                 || matches!(read_res, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset),
             "expected clean EOF or RST with 0 bytes, got {read_res:?}"
         );
-        assert!(buf.is_empty());
+        assert_eq!(buf, [] as [u8; 0]);
         assert_eq!(fb_conns.load(Ordering::Acquire), 0);
         let rendered = metrics.render();
         assert!(

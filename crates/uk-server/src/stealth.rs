@@ -7669,7 +7669,7 @@ lZiPavn80Q3P2tX4SwUM5d7HkQ4H/OZuAV2axTGK/dF9/F9AaE+IlsDX6kRMWh9R
             );
             ctrl.set_writable(true);
             task.await.unwrap();
-            assert!(ctrl.written_bytes().is_empty());
+            assert_eq!(ctrl.written_bytes(), [] as [u8; 0]);
             assert!(
                 metrics.render().contains(
                     "uncrowned_king_server_stealth_own_cert_blocked_connections_total 1\n"
@@ -7731,7 +7731,7 @@ lZiPavn80Q3P2tX4SwUM5d7HkQ4H/OZuAV2axTGK/dF9/F9AaE+IlsDX6kRMWh9R
             time::sleep_until(t0 + short_ttl + Duration::from_millis(15)).await;
             ctrl.set_writable(true);
             task.await.unwrap();
-            assert!(ctrl.written_bytes().is_empty());
+            assert_eq!(ctrl.written_bytes(), [] as [u8; 0]);
             assert_eq!(sec.own_cert_key_status(), OwnCertKeyStatus::Unknown);
             assert!(metrics.render().contains("uncrowned_king_server_ready 0\n"));
             assert!(
@@ -7805,7 +7805,7 @@ lZiPavn80Q3P2tX4SwUM5d7HkQ4H/OZuAV2axTGK/dF9/F9AaE+IlsDX6kRMWh9R
             .unwrap();
             ctrl.set_writable(true);
             task.await.unwrap();
-            assert!(ctrl.written_bytes().is_empty());
+            assert_eq!(ctrl.written_bytes(), [] as [u8; 0]);
             assert!(
                 metrics.render().contains(
                     "uncrowned_king_server_stealth_own_cert_blocked_connections_total 1\n"
@@ -7885,7 +7885,7 @@ lZiPavn80Q3P2tX4SwUM5d7HkQ4H/OZuAV2axTGK/dF9/F9AaE+IlsDX6kRMWh9R
             assert_eq!(gen2, 2);
             ctrl.set_writable(true);
             task.await.unwrap();
-            assert!(ctrl.written_bytes().is_empty());
+            assert_eq!(ctrl.written_bytes(), [] as [u8; 0]);
             assert!(metrics.render().contains("uncrowned_king_server_ready 1\n"));
             assert!(
                 metrics.render().contains(

@@ -1870,7 +1870,7 @@ secret = "0123456789abcdef0123456789abcdef"
 
         let mut short_id = "deadbeefcafebabe".to_owned();
         short_id.zeroize();
-        assert!(short_id.is_empty());
+        assert_eq!(short_id, "");
     }
 
     #[cfg(unix)]

@@ -353,7 +353,7 @@ fn run_keygen(
     if let Some(path) = out_key {
         println!("private_key_path = \"{path}\"");
     } else {
-        println!("private_key = \"{}\"", &*priv_hex);
+        println!("private_key = \"{}\"", *priv_hex);
     }
     println!("server_public_key = \"{}\"", public_key.to_hex());
     println!("short_id = \"{}\"", short_id.to_hex());

@@ -4571,7 +4571,7 @@ credentials = []
         assert!(rendered.contains("<redacted>"), "{rendered}");
 
         cred.zeroize_secret();
-        assert!(cred.secret.is_empty());
+        assert_eq!(cred.secret, "");
         assert_eq!(cred.short_id.as_deref(), Some(""));
 
         let cred_none = CredentialConfig {
