@@ -957,6 +957,21 @@ mod tests {
 
     use super::*;
 
+    /// Serializes the scoped-subscriber log-capture tests below.
+    ///
+    /// `tracing-core` rebuilds its process-global callsite interest
+    /// cache whenever a `Dispatch` is created or dropped. When several
+    /// tests run concurrently, each with its own scoped
+    /// `fmt` subscriber, a sibling test's dispatch churn can rebuild
+    /// the cache in a window where this test's dispatch is not yet
+    /// reflected, caching `Interest::never` for callsites this test
+    /// then emits through its scoped subscriber — the event is
+    /// silently skipped and log capture comes up empty. Holding this
+    /// lock for the whole capture excludes concurrent dispatch churn
+    /// from the sibling capture tests.
+    static LOG_CAPTURE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     #[test]
     fn command_definition_is_valid() {
         Args::command().debug_assert();
@@ -1475,6 +1490,8 @@ secret = "0123456789abcdef0123456789abcdef"
             }
         }
 
+        let _log_guard = LOG_CAPTURE_LOCK.lock().await;
+        tracing::callsite::rebuild_interest_cache();
         let dir = std::env::temp_dir().join(format!(
             "uk-server-main-reload-redact-{}",
             std::process::id()
@@ -1584,6 +1601,8 @@ short_id = 0x1122334455667788
             }
         }
 
+        let _log_guard = LOG_CAPTURE_LOCK.lock().await;
+        tracing::callsite::rebuild_interest_cache();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (reload_handle, reload_rx) = server_reload_channel();
@@ -1630,10 +1649,6 @@ short_id = 0x1122334455667788
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("blocking config loader thread must enter closure before timing out");
         let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        eprintln!(
-            "DIAG timeout-test elapsed={elapsed:?} keep_running={keep_running} captured_len={} captured={captured:?}",
-            captured.len()
-        );
         assert!(
             captured.contains("server.config.reload_load_timeout"),
             "expected reload_load_timeout log, got: {captured}"
@@ -1663,6 +1678,8 @@ short_id = 0x1122334455667788
             }
         }
 
+        let _log_guard = LOG_CAPTURE_LOCK.lock().await;
+        tracing::callsite::rebuild_interest_cache();
         let (reload_handle, reload_rx) = server_reload_channel();
         drop(reload_rx);
         let permits = Arc::new(tokio::sync::Semaphore::new(2));
